@@ -29,6 +29,7 @@ class Statement:
 
     line: int
     target: str
+    star: bool = False
 
 
 @dataclass(frozen=True)
@@ -180,7 +181,8 @@ class _ImportVisitor(ast.NodeVisitor):
             self._add(alias.name, node.lineno)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        self.statements.append(Statement(node.lineno, "." * node.level + (node.module or "")))
+        star = any(alias.name == "*" for alias in node.names)
+        self.statements.append(Statement(node.lineno, "." * node.level + (node.module or ""), star))
         base = _absolute_base(node, self._module)
         if base is None:
             return
