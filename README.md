@@ -14,14 +14,14 @@ Add the hook to `prek.toml`, pinned to a release tag:
 ```toml
 [[repos]]
 repo = "https://github.com/crypdick/architecture-boundaries"
-rev = "v2.1.0"
+rev = "v3.0.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
 
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+https://github.com/crypdick/architecture-boundaries@v2.1.0" architecture-boundaries
+uvx --from "git+https://github.com/crypdick/architecture-boundaries@v3.0.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
@@ -41,8 +41,13 @@ These are rules, not options.
 - **One facade.** A multi-module package with any public surface exposes exactly
   `<package>.api`. Single-module packages expose their root. An empty list means
   private-only.
-- **Facades stay narrow.** With `api_max_exports` set, every `<package>.api` may
-  export at most that many names. No package gets its own limit.
+- **Facades declare their surface.** Every `<package>.api` assigns `__all__` exactly
+  once, at top level, to a literal list or tuple of distinct strings. Extending,
+  recomputing, or reading it elsewhere in the module fails.
+- **Facades stay narrow.** With `api_max_exports` set, `__all__` may hold at most
+  that many names. No package gets its own limit.
+- **No star imports.** `from x import *` fails in every scanned module, whatever
+  it imports from.
 - **Same-role peers are strangers.** Cross-package imports between packages of
   one role need that role listed in its own `allowed_dependencies`.
 - **`TYPE_CHECKING` imports count.** Both gates apply; the kind only labels the finding.
@@ -85,15 +90,10 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
 - `file_overrides`: optional table keyed by exact repository-relative path. Each
   entry holds `allow_unbounded_inbound_imports = true` and a nonempty `reason`.
   Overrides need the budget enabled and never relax outbound rules.
-- `api_max_exports`: optional positive integer. Limits the names each package's
-  public `<root>.api` module exports; a single-module package exposing its own root
-  is not counted. A literal list or tuple of strings assigned once to a top-level
-  `__all__` sets the count. Otherwise the count is the distinct names without a
-  leading underscore that top-level statements bind: `import`, `from ... import`
-  (the `as` name when present, never `__future__`), `def`, `class`, and assignment
-  to a plain name. Statements nested in `if` or `try` are not counted. A star import
-  without a literal `__all__` fails, because its names cannot be counted. Omitting
-  the field disables the budget.
+- `api_max_exports`: optional positive integer. Limits the length of `__all__` in
+  each package's public `<root>.api` module; a single-module package exposing its
+  own root is not counted. Omitting the field disables the budget, not the
+  `__all__` requirement.
 - `standalone_modules`: optional exact module list. These may import only the
   standard library: no first-party siblings, no third-party packages.
 - `stdlib_only`: optional boolean, default false. Every scanned module may import
@@ -155,10 +155,10 @@ the import.
 It doesn't see `sys.modules[...]` lookups, `getattr` with a computed name, modules
 reached through an alias assigned from an import, computed dynamic targets,
 reassigned callables, reflection, subprocesses, or data-file access. It checks
-module surfaces, not which exported symbols an importer uses; `api_max_exports`
-only counts them. The count trusts a literal `__all__` and does not see names added
-by `__all__.extend(...)`, `globals()`, or a module `__getattr__`. Code outside the
-configured source roots is not checked.
+module surfaces, not which exported symbols an importer uses: a name a facade binds
+but leaves out of `__all__` can still be imported. It does not check that the names
+in `__all__` exist, and does not see names added through `globals()` or a module
+`__getattr__`. Code outside the configured source roots is not checked.
 
 ## Develop
 
