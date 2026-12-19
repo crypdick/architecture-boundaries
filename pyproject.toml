@@ -1,0 +1,26 @@
+[project]
+name = "architecture-boundaries"
+version = "1.0.0"
+description = "Opinionated first-party import boundary checker for Python repositories."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Ricardo Decal" }]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+architecture-boundaries = "architecture_boundaries.api:main"
+
+[dependency-groups]
+dev = ["mypy==1.17.0", "ruff==0.15.20"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.mypy]
+strict = true
+warn_unused_configs = true
+show_error_codes = true
+files = ["src"]

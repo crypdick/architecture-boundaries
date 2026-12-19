@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
+import tomllib
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-
-import tomllib
 
 from .policy import Diagnostic, Package, Policy, Role
 from .schema import fields, module_name, positive, source_path

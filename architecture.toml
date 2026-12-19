@@ -1,0 +1,25 @@
+version = 2
+# The checker checks itself: one stdlib-only package behind its api facade.
+source_roots = [
+  {path = "src/architecture_boundaries", module = "architecture_boundaries"},
+  {path = "tests", module = "tests"},
+]
+stdlib_only = true
+check_package_cycles = true
+
+[roles.checker]
+allowed_dependencies = []
+[roles.test]
+allowed_dependencies = []
+
+[[packages]]
+name = "checker"
+root = "architecture_boundaries"
+role = "checker"
+public_modules = ["architecture_boundaries.api"]
+
+[[packages]]
+name = "tests"
+root = "tests"
+role = "test"
+public_modules = []
