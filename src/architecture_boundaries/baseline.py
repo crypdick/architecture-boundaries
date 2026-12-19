@@ -21,6 +21,7 @@ ViolationKey = tuple[str, str, str, str, str]
 
 _VIOLATION_FIELDS = {"importer", "importer_role", "target_role", "rule", "kind", "count", "imports", "reason"}
 _INBOUND_FIELDS = {"path", "count", "reason"}
+_API_EXPORT_FIELDS = {"module", "count", "reason"}
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,8 @@ class Baseline:
     """Recorded imports per key, as a multiset: one entry per occurrence in source."""
     inbound_importers: dict[str, int] = field(default_factory=dict)
     """Recorded importer count for each over-budget root module, by repository-relative path."""
+    api_exports: dict[str, int] = field(default_factory=dict)
+    """Recorded exported-name count for each over-budget ``api`` module, by module name."""
 
 
 def load_baseline(path: Path) -> Baseline:
@@ -40,7 +43,7 @@ def load_baseline(path: Path) -> Baseline:
     raw = schema.table(
         schema.load_toml(path),
         "baseline",
-        {"version", "violations", "root_module_inbound_imports"},
+        {"version", "violations", "root_module_inbound_imports", "api_exports"},
         {"version"},
     )
     schema.version(raw, "baseline")
@@ -59,6 +62,14 @@ def load_baseline(path: Path) -> Baseline:
         if module_path in baseline.inbound_importers:
             raise ConfigError(f"duplicate root-module inbound-import entry {module_path!r}")
         baseline.inbound_importers[module_path] = schema.positive_int(item["count"], f"{where}.count")
+    for index, entry in enumerate(schema.tables(raw.get("api_exports", []), "api_exports")):
+        where = f"api_exports[{index}]"
+        item = schema.table(entry, where, _API_EXPORT_FIELDS)
+        schema.reason(item["reason"], f"{where}.reason")
+        module = schema.module_name(item["module"], f"{where}.module")
+        if module in baseline.api_exports:
+            raise ConfigError(f"duplicate api-export entry {module!r}")
+        baseline.api_exports[module] = schema.positive_int(item["count"], f"{where}.count")
     return baseline
 
 
