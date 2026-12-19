@@ -598,21 +598,35 @@ reason = "Migrate caller with domain facade."
         self.assert_passes()
         self.write("architecture-baseline.toml", entry.replace("lines=6", "lines=7"))
         output = self.assert_rejected("architecture-baseline.toml: architecture-ratchet:")
-        self.assertIn("ceiling for 'acme.domain' rose from 6 at HEAD to 7", output)
+        self.assertIn("package-line ceilings total 7, above the 6 allowed by HEAD", output)
         self.write("architecture-baseline.toml", entry)
-        self.policy = self.policy.replace("package_max_lines = 3", "package_max_lines = 4")
-        self.assert_rejected(
-            "architecture.toml: architecture-ratchet: package_max_lines rose from 3 at HEAD to 4"
-        )
-        self.policy = self.policy.replace("package_max_lines = 4", "package_max_lines = 3")
+        for loosened, finding in (
+            ("package_max_lines = 4", "package_max_lines was 3 at HEAD and rose to 4"),
+            ("", "package_max_lines was 3 at HEAD and is now unset"),
+        ):
+            with self.subTest(loosened=loosened):
+                self.policy = self.policy.replace("package_max_lines = 3", loosened)
+                self.assert_rejected(f"architecture.toml: architecture-ratchet: {finding}")
+                self.policy = self.policy.replace(
+                    "version = 2\n" + loosened, "version = 2\npackage_max_lines = 3"
+                )
         # A second package cannot buy its way past a limit that was already in force.
         self.write("src/acme/adapter/internal.py", "A = 1\nB = 2\nC = 3\n")
         second = '[[package_lines]]\npackage="acme.adapter"\nlines=9\nreason="Later."\n'
         self.write("architecture-baseline.toml", entry + second)
-        self.assert_rejected("new ceiling for 'acme.adapter', which had none at HEAD")
-        # Lowering the limit is the one event that may bring new packages into the baseline.
-        self.write("src/acme/adapter/internal.py", "A = 1\nB = 2\n")
+        self.assert_rejected("package-line ceilings total 15, above the 6 allowed by HEAD")
+        # Moving code moves its debt: the total did not rise, so a rename or split passes.
+        self.write("src/acme/domain/internal.py", "")
+        self.write("architecture-baseline.toml", entry.replace("acme.domain", "acme.adapter"))
+        self.assert_passes()
+        # A lowered limit may bring in packages that were legal before, at no more than the old limit.
         self.policy = self.policy.replace("package_max_lines = 3", "package_max_lines = 2")
+        self.write("src/acme/entry.py", "A = 1\nB = 2\nC = 3\n")
+        moved = entry.replace("acme.domain", "acme.adapter")
+        newly = '[[package_lines]]\npackage="acme.entry"\nlines={}\nreason="Newly covered."\n'
+        self.write("architecture-baseline.toml", moved + newly.format(9))
+        self.assert_rejected("package-line ceilings total 15, above the 6 allowed by HEAD")
+        self.write("architecture-baseline.toml", moved + newly.format(3))
         self.assert_passes()
 
     def test_api_budget_counts_declared_exports(self) -> None:
