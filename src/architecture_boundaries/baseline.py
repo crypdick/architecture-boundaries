@@ -1,244 +1,119 @@
-"""Exact, reviewed import-debt baseline comparison."""
+"""Reviewed debt: exact exceptions that may only shrink."""
 
 from __future__ import annotations
 
-import tomllib
-from collections import defaultdict
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
-from .policy import Diagnostic, Package, Policy, Role
-from .schema import fields, module_name, positive, source_path
+from . import schema
+from .boundaries import describe
+from .diagnostics import ConfigError, Diagnostic
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from .imports import Violation
+    from .boundaries import Violation
+    from .policy import Policy
+
+# importer, importer role, target role, rule, import kind
+ViolationKey = tuple[str, str, str, str, str]
+
+_VIOLATION_FIELDS = {"importer", "importer_role", "target_role", "rule", "kind", "count", "imports", "reason"}
+_INBOUND_FIELDS = {"path", "count", "reason"}
 
 
 @dataclass(frozen=True)
-class BaselineEntry:
-    importer: str
-    importer_role: str
-    target_role: str
-    rule: str
-    kind: str
-    count: int
-    imports: tuple[str, ...]
-    reason: str
-
-    @property
-    def key(self) -> tuple[str, str, str, str, str]:
-        return (self.importer, self.importer_role, self.target_role, self.rule, self.kind)
+class Baseline:
+    path: Path
+    violations: dict[ViolationKey, Counter[str]] = field(default_factory=dict)
+    """Recorded imports per key, as a multiset: one entry per occurrence in source."""
+    inbound_importers: dict[str, int] = field(default_factory=dict)
+    """Recorded importer count for each over-budget root module, by repository-relative path."""
 
 
-@dataclass(frozen=True)
-class RootModuleInboundImportBaselineEntry:
-    path: str
-    count: int
-    reason: str
-
-
-@dataclass(frozen=True)
-class ArchitectureBaseline:
-    violations: tuple[BaselineEntry, ...]
-    root_module_inbound_imports: tuple[RootModuleInboundImportBaselineEntry, ...]
-
-
-def _load_toml(path: Path) -> dict[str, Any]:
-    with path.open("rb") as handle:
-        return tomllib.load(handle)
-
-
-def load_baseline(path: Path) -> ArchitectureBaseline:
+def load_baseline(path: Path) -> Baseline:
+    """Parse the baseline; a missing file means no recorded debt."""
+    baseline = Baseline(path)
     if not path.exists():
-        return ArchitectureBaseline((), ())
-    raw = _load_toml(path)
-    fields(raw, {"version", "violations", "root_module_inbound_imports"}, {"version"})
-    if type(raw.get("version")) is not int or raw["version"] != 2:
-        raise ValueError("architecture baseline version must be 2")
-    for key in ("violations", "root_module_inbound_imports"):
-        if not isinstance(raw.get(key, []), list):
-            raise TypeError(f"{key} must be an array of tables")
-        for entry in raw.get(key, []):
-            expected = (
-                {"importer", "importer_role", "target_role", "rule", "kind", "count", "imports", "reason"}
-                if key == "violations"
-                else {"path", "count", "reason"}
-            )
-            fields(entry, expected, expected)
-            positive(entry["count"])
-            if not isinstance(entry["reason"], str) or not entry["reason"].strip():
-                raise ValueError("baseline entries require a nonempty reason")
-            if key == "violations":
-                module_name(entry["importer"])
-                module_name(entry["importer_role"])
-                module_name(entry["target_role"])
-                if entry["kind"] not in {"runtime-import", "type-checking-import"} or entry["rule"] not in {
-                    "visibility",
-                    "direction",
-                }:
-                    raise ValueError("invalid baseline gate or import kind")
-                if not isinstance(entry["imports"], list) or len(entry["imports"]) != entry["count"]:
-                    raise ValueError("baseline count must match its exact imports")
-                for imported in entry["imports"]:
-                    module_name(imported)
-            else:
-                source_path(entry["path"])
-    return ArchitectureBaseline(
-        violations=tuple(
-            BaselineEntry(
-                importer=item["importer"],
-                importer_role=item["importer_role"],
-                target_role=item["target_role"],
-                rule=item["rule"],
-                kind=item["kind"],
-                count=item["count"],
-                imports=tuple(item["imports"]),
-                reason=item.get("reason", "").strip(),
-            )
-            for item in raw.get("violations", ())
-        ),
-        root_module_inbound_imports=tuple(
-            RootModuleInboundImportBaselineEntry(
-                path=item["path"],
-                count=item["count"],
-                reason=item.get("reason", "").strip(),
-            )
-            for item in raw.get("root_module_inbound_imports", ())
-        ),
+        return baseline
+    raw = schema.table(
+        schema.load_toml(path),
+        "baseline",
+        {"version", "violations", "root_module_inbound_imports"},
+        {"version"},
     )
+    schema.version(raw, "baseline")
+    for index, entry in enumerate(schema.tables(raw.get("violations", []), "violations")):
+        key, imports = _violation(entry, f"violations[{index}]")
+        if key in baseline.violations:
+            raise ConfigError(f"duplicate baseline entry {key!r}")
+        baseline.violations[key] = imports
+    for index, entry in enumerate(
+        schema.tables(raw.get("root_module_inbound_imports", []), "root_module_inbound_imports")
+    ):
+        where = f"root_module_inbound_imports[{index}]"
+        item = schema.table(entry, where, _INBOUND_FIELDS)
+        schema.reason(item["reason"], f"{where}.reason")
+        module_path = schema.repo_path(item["path"], f"{where}.path")
+        if module_path in baseline.inbound_importers:
+            raise ConfigError(f"duplicate root-module inbound-import entry {module_path!r}")
+        baseline.inbound_importers[module_path] = schema.positive_int(item["count"], f"{where}.count")
+    return baseline
 
 
-def _boundary_message(
-    violation: Violation,
-    importer_package: Package,
-    target_package: Package,
-    roles: dict[str, Role],
-    default_guidance: str,
-) -> str:
-    importer_role = roles[importer_package.role]
-    if violation.rule == "visibility":
-        public = ", ".join(sorted(target_package.public_modules)) or "(none)"
-        return (
-            f"{violation.importer!r} ({importer_package.root}) imports private module "
-            f"{violation.imported!r} from package {target_package.root!r} via "
-            f"{violation.kind}; declared public modules: {public}. "
-            f"To fix: import the package's declared facade. For a multi-module package, "
-            f"expose names through {target_package.root}.api instead of making an "
-            "implementation module public."
-        )
-    allowed = ", ".join(sorted(importer_role.allowed)) or "(none)"
-    direction = roles[violation.target_role].violation_guidance or default_guidance
-    return (
-        f"{violation.importer!r} ({importer_role.name}) imports {violation.imported!r} "
-        f"({violation.target_role}) via {violation.kind}; allowed roles: {allowed}. "
-        f"To fix: {direction}"
+def _violation(entry: object, where: str) -> tuple[ViolationKey, Counter[str]]:
+    item = schema.table(entry, where, _VIOLATION_FIELDS)
+    schema.reason(item["reason"], f"{where}.reason")
+    imports = item["imports"]
+    # Repeats are meaningful, so this list is not deduplicated like other string lists.
+    if not isinstance(imports, list) or len(imports) != schema.positive_int(item["count"], f"{where}.count"):
+        raise ConfigError(f"{where}.count must equal the number of listed imports")
+    key = (
+        schema.module_name(item["importer"], f"{where}.importer"),
+        schema.module_name(item["importer_role"], f"{where}.importer_role"),
+        schema.module_name(item["target_role"], f"{where}.target_role"),
+        schema.choice(item["rule"], f"{where}.rule", ("visibility", "direction")),
+        schema.choice(item["kind"], f"{where}.kind", ("runtime-import", "type-checking-import")),
     )
+    return key, Counter(schema.module_name(name, f"{where}.imports") for name in imports)
 
 
-def _validate_baseline(
-    baseline: tuple[BaselineEntry, ...],
-    baseline_path: Path,
-) -> tuple[dict[tuple[str, str, str, str, str], BaselineEntry], list[Diagnostic]]:
-    entries: dict[tuple[str, str, str, str, str], BaselineEntry] = {}
-    diagnostics: list[Diagnostic] = []
-    for entry in baseline:
-        if entry.key in entries:
-            diagnostics.append(
-                Diagnostic(
-                    baseline_path.as_posix(),
-                    0,
-                    "architecture-baseline",
-                    f"duplicate baseline entry {entry.key!r}",
-                )
-            )
-        if (
-            entry.rule not in {"direction", "visibility"}
-            or entry.count < 1
-            or entry.count != len(entry.imports)
-            or not entry.reason
-        ):
-            diagnostics.append(
-                Diagnostic(
-                    baseline_path.as_posix(),
-                    0,
-                    "architecture-baseline",
-                    (
-                        f"entry {entry.key!r} needs a direction or visibility rule, "
-                        "a positive count matching imports, and a nonempty reason"
-                    ),
-                )
-            )
-        entries[entry.key] = entry
-    return entries, diagnostics
-
-
-def compare_baseline(
-    current: list[Violation],
-    baseline: tuple[BaselineEntry, ...],
-    classified: dict[str, Package],
-    policy: Policy,
-    baseline_path: Path,
+def unrecorded_violations(
+    violations: list[Violation], baseline: Baseline, policy: Policy
 ) -> list[Diagnostic]:
-    entries, diagnostics = _validate_baseline(baseline, baseline_path)
-    grouped: dict[tuple[str, str, str, str, str], list[Violation]] = defaultdict(list)
-    for violation in current:
-        key = (
-            violation.importer,
-            classified[violation.importer].role,
-            violation.target_role,
-            violation.rule,
-            violation.kind,
-        )
-        grouped[key].append(violation)
-    packages_by_root = {package.root: package for package in classified.values()}
-    roles_by_name = {role.name: role for role in policy.roles}
+    """Report violations the baseline does not cover, and recorded debt that no longer exists."""
 
-    for key, violations in grouped.items():
-        expected = entries.get(key)
-        remaining: defaultdict[str, int] = defaultdict(int)
-        if expected:
-            for imported in expected.imports:
-                remaining[imported] += 1
-        new_violations: list[Violation] = []
-        for violation in violations:
-            if remaining[violation.imported]:
-                remaining[violation.imported] -= 1
-            else:
-                new_violations.append(violation)
-        diagnostics.extend(
-            Diagnostic(
-                violation.path,
-                violation.line,
-                f"architecture-{violation.rule}",
-                _boundary_message(
-                    violation,
-                    classified[violation.importer],
-                    packages_by_root[violation.target_package],
-                    roles_by_name,
-                    policy.default_violation_guidance,
-                ),
-            )
-            for violation in new_violations
+    def stale(message: str) -> Diagnostic:
+        return Diagnostic(baseline.path.as_posix(), 0, "architecture-baseline-stale", message)
+
+    found: defaultdict[ViolationKey, list[Violation]] = defaultdict(list)
+    for violation in violations:
+        dependency = violation.dependency
+        key: ViolationKey = (
+            dependency.importer,
+            dependency.source.role,
+            dependency.target.role,
+            violation.rule,
+            dependency.kind,
         )
-        missing_count = sum(remaining.values())
-        if expected and missing_count:
+        found[key].append(violation)
+
+    diagnostics: list[Diagnostic] = []
+    for key, group in found.items():
+        remaining = Counter(baseline.violations.get(key, ()))
+        for violation in group:
+            if remaining[violation.dependency.imported]:
+                remaining[violation.dependency.imported] -= 1
+            else:
+                diagnostics.append(describe(violation, policy))
+        gone = sum(remaining.values())
+        if gone:
             diagnostics.append(
-                Diagnostic(
-                    baseline_path.as_posix(),
-                    0,
-                    "architecture-baseline-stale",
-                    (f"{key!r} has {missing_count} recorded import(s) no longer in source; shrink the entry"),
-                )
+                stale(f"{key!r} has {gone} recorded import(s) no longer in source; shrink the entry")
             )
     diagnostics.extend(
-        Diagnostic(
-            baseline_path.as_posix(),
-            0,
-            "architecture-baseline-stale",
-            f"{key!r} no longer matches source; remove it",
-        )
-        for key in entries.keys() - grouped.keys()
+        stale(f"{key!r} no longer matches source; remove it")
+        for key in baseline.violations.keys() - found.keys()
     )
     return diagnostics

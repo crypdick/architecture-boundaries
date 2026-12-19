@@ -97,6 +97,13 @@ public_modules = ["acme.adapter.api"]
             self.assertIn(code, result.stdout)
         return result.stdout
 
+    def assert_config_error(self, fragment: str) -> None:
+        result = self.run_check()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("architecture configuration error", result.stdout)
+        self.assertIn(fragment, result.stdout)
+        self.assertNotIn("Traceback", result.stdout + result.stderr)
+
     def test_allowed_public_and_internal_imports_pass(self) -> None:
         self.write(
             "src/acme/adapter/api.py", "from acme.domain.api import Contract\nfrom . import internal\n"
@@ -179,23 +186,51 @@ public_modules = ["acme.adapter.api"]
 
     def test_invalid_policy_fails_closed(self) -> None:
         valid = self.policy
-        for policy in (
-            valid.replace("version = 2", "version = true"),
-            valid.replace("version = 2", "version = 2.0"),
-            valid.replace("version = 2", "version = 2\nunknown = true"),
-            valid.replace('module = "acme"', 'module = "acme.*"'),
-            valid.replace('path = "src/acme"', 'path = "../outside"'),
-            valid.replace('path = "src/acme"', 'path = "absent"'),
-            valid.replace('role = "domain"', 'role = "unknown"'),
-            valid.replace("allowed_dependencies = []", 'allowed_dependencies = ["unknown"]'),
-            valid.replace('public_modules = ["acme.domain.api"]', 'public_modules = ["acme.domain.absent"]'),
-            valid.replace("include_descendants = false", 'include_descendants = "false"'),
-            valid.replace('name = "domain"', 'name = "adapter"'),
-            "not valid TOML",
+        for policy, fragment in (
+            (valid.replace("version = 2", "version = true"), "version must be integer 2"),
+            (valid.replace("version = 2", "version = 2.0"), "version must be integer 2"),
+            (valid.replace("version = 2", "version = 2\nunknown = true"), "unknown field(s): unknown"),
+            (valid.replace('module = "acme"', 'module = "acme.*"'), "source_roots[0].module"),
+            (valid.replace('path = "src/acme"', 'path = "../outside"'), "source_roots[0].path"),
+            (valid.replace('path = "src/acme"', 'path = "absent"'), "source root is not a directory"),
+            (valid.replace('role = "domain"', 'role = "unknown"'), "unknown role 'unknown'"),
+            (
+                valid.replace("allowed_dependencies = []", 'allowed_dependencies = ["unknown"]'),
+                "roles.domain allows unknown role(s): unknown",
+            ),
+            (
+                valid.replace('public_modules = ["acme.domain.api"]', 'public_modules = ["acme.other.api"]'),
+                "outside its root 'acme.domain'",
+            ),
+            (
+                valid.replace("include_descendants = false", 'include_descendants = "false"'),
+                "packages[0].include_descendants must be a boolean",
+            ),
+            ("not valid TOML", "architecture.toml is not valid TOML"),
         ):
             with self.subTest(policy=policy):
                 self.policy = policy
-                self.assert_rejected("architecture")
+                self.assert_config_error(fragment)
+
+    def test_policy_findings_that_need_the_source_tree_use_relative_paths(self) -> None:
+        valid = self.policy
+        for policy, fragment in (
+            (
+                valid.replace(
+                    'public_modules = ["acme.domain.api"]', 'public_modules = ["acme.domain.absent"]'
+                ),
+                "package 'domain' exposes unknown module 'acme.domain.absent'",
+            ),
+            (valid.replace('name = "domain"', 'name = "adapter"'), "duplicate package name 'adapter'"),
+            (
+                valid.replace('root = "acme.sibling"', 'root = "acme.entry"'),
+                "duplicate package root 'acme.entry'",
+            ),
+        ):
+            with self.subTest(policy=policy):
+                self.policy = policy
+                output = self.assert_rejected(f"architecture.toml: architecture-policy: {fragment}")
+                self.assertNotIn(str(self.root), output)
 
     def test_public_api_must_belong_to_declared_owner(self) -> None:
         self.policy += (

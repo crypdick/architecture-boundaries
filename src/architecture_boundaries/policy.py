@@ -1,21 +1,36 @@
-"""Policy loading and first-party package classification."""
+"""The architecture policy a repository declares in ``architecture.toml``."""
 
 from __future__ import annotations
 
-import tomllib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from .schema import validate_policy
+from . import schema
+from .diagnostics import ConfigError
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+_DEFAULT_GUIDANCE = "Depend on the declared inward contract or assemble at an exact composition root."
+_REQUIRED = {"version", "source_roots", "roles", "packages"}
+_OPTIONAL = {
+    "package_families",
+    "composition_roots",
+    "default_violation_guidance",
+    "root_module_max_inbound_importers",
+    "file_overrides",
+    "check_package_cycles",
+    "standalone_modules",
+    "dynamic_loading",
+    "stdlib_only",
+}
 
 
 @dataclass(frozen=True)
 class SourceRoot:
     path: Path
     module: str
+    """Dotted prefix of every module under ``path``; empty for a flat root."""
     exclude: tuple[str, ...]
 
 
@@ -24,6 +39,7 @@ class Role:
     name: str
     allowed: frozenset[str]
     violation_guidance: str
+    """Remediation shown to an importer that may not depend on this role."""
 
 
 @dataclass(frozen=True)
@@ -37,378 +53,172 @@ class Package:
 
 @dataclass(frozen=True)
 class PackageFamily:
+    """Every direct child package of ``prefix`` becomes its own package."""
+
     name: str
-    root_pattern: str
+    prefix: str
     role: str
-    public_modules: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class FileOverride:
-    allow_unbounded_inbound_imports: bool
+    public_templates: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class Policy:
+    root: Path
+    path: Path
     source_roots: tuple[SourceRoot, ...]
-    composition_roots: frozenset[str]
-    roles: tuple[Role, ...]
+    roles: dict[str, Role]
     packages: tuple[Package, ...]
     package_families: tuple[PackageFamily, ...]
-    root_module_max_inbound_importers: int | None
-    file_overrides: tuple[tuple[str, FileOverride], ...]
+    composition_roots: frozenset[str]
     default_violation_guidance: str
+    inbound_importer_limit: int | None
+    unbounded_inbound_paths: frozenset[str]
     check_package_cycles: bool
     standalone_modules: frozenset[str]
     dynamic_loading: frozenset[str]
     stdlib_only: bool
 
 
-@dataclass(frozen=True)
-class SourceModule:
-    name: str
-    path: Path
-    is_package: bool
-
-
-@dataclass(frozen=True, order=True)
-class Diagnostic:
-    path: str
-    line: int
-    code: str
-    message: str
-
-    def render(self) -> str:
-        location = f"{self.path}:{self.line}" if self.line else self.path
-        return f"{location}: {self.code}: {self.message}"
-
-
-def _load_toml(path: Path) -> dict[str, Any]:
-    with path.open("rb") as handle:
-        return tomllib.load(handle)
-
-
 def load_policy(root: Path, path: Path) -> Policy:
-    raw = _load_toml(path)
-    validate_policy(raw)
-    root_module_max_inbound_importers = raw.get("root_module_max_inbound_importers")
-    raw_file_overrides = raw.get("file_overrides", {})
-    if not isinstance(raw_file_overrides, dict):
-        raise TypeError("file_overrides must be a table of exact source-relative paths")
-    file_overrides: list[tuple[str, FileOverride]] = []
-    for source_path, item in raw_file_overrides.items():
-        if not isinstance(item, dict) or set(item) != {"allow_unbounded_inbound_imports", "reason"}:
-            raise ValueError(
-                f"file override {source_path!r} must declare only allow_unbounded_inbound_imports"
-            )
-        if item["allow_unbounded_inbound_imports"] is not True:
-            raise ValueError(f"file override {source_path!r} must set allow_unbounded_inbound_imports = true")
-        file_overrides.append((source_path, FileOverride(allow_unbounded_inbound_imports=True)))
-    source_roots = tuple(
-        SourceRoot(
-            path=root / item["path"],
-            module=item["module"],
-            exclude=tuple(item.get("exclude", ())),
-        )
-        for item in raw.get("source_roots", ())
-    )
-    roles = tuple(
-        Role(
-            name=name,
-            allowed=frozenset(item.get("allowed_dependencies", ())),
-            violation_guidance=item.get("violation_guidance", "").strip(),
-        )
-        for name, item in raw.get("roles", {}).items()
-    )
-    packages = tuple(
-        Package(
-            name=item["name"],
-            root=item["root"],
-            role=item["role"],
-            public_modules=frozenset(item["public_modules"]),
-            include_descendants=item.get("include_descendants", True),
-        )
-        for item in raw.get("packages", ())
-    )
-    package_families = tuple(
-        PackageFamily(
-            name=item["name"],
-            root_pattern=item["root_pattern"],
-            role=item["role"],
-            public_modules=tuple(item["public_modules"]),
-        )
-        for item in raw.get("package_families", ())
-    )
+    raw = schema.table(schema.load_toml(path), "policy", _REQUIRED | _OPTIONAL, _REQUIRED)
+    schema.version(raw, "policy")
+    roles = _roles(raw["roles"])
+    limit = raw.get("root_module_max_inbound_importers")
+    if limit is not None:
+        schema.positive_int(limit, "root_module_max_inbound_importers")
+    unbounded = _unbounded_inbound_paths(raw.get("file_overrides", {}))
+    if unbounded and limit is None:
+        raise ConfigError("file_overrides require root_module_max_inbound_importers")
     return Policy(
-        source_roots=source_roots,
-        composition_roots=frozenset(raw.get("composition_roots", ())),
+        root=root,
+        path=path,
+        source_roots=_source_roots(raw["source_roots"], root),
         roles=roles,
-        packages=packages,
-        package_families=package_families,
-        root_module_max_inbound_importers=root_module_max_inbound_importers,
-        file_overrides=tuple(file_overrides),
-        default_violation_guidance=raw.get(
-            "default_violation_guidance",
-            "Depend on the declared inward contract or assemble at an exact composition root.",
-        ).strip(),
-        check_package_cycles=raw.get("check_package_cycles", False),
-        standalone_modules=frozenset(raw.get("standalone_modules", ())),
-        dynamic_loading=frozenset(raw.get("dynamic_loading", {})),
-        stdlib_only=raw.get("stdlib_only", False),
+        packages=tuple(
+            _package(entry, f"packages[{index}]", roles)
+            for index, entry in enumerate(schema.tables(raw["packages"], "packages"))
+        ),
+        package_families=tuple(
+            _family(entry, f"package_families[{index}]", roles)
+            for index, entry in enumerate(schema.tables(raw.get("package_families", []), "package_families"))
+        ),
+        composition_roots=frozenset(
+            schema.module_names(raw.get("composition_roots", []), "composition_roots")
+        ),
+        default_violation_guidance=schema.text(
+            raw.get("default_violation_guidance", _DEFAULT_GUIDANCE), "default_violation_guidance"
+        ),
+        inbound_importer_limit=limit,
+        unbounded_inbound_paths=unbounded,
+        check_package_cycles=schema.boolean(raw.get("check_package_cycles", False), "check_package_cycles"),
+        standalone_modules=frozenset(
+            schema.module_names(raw.get("standalone_modules", []), "standalone_modules")
+        ),
+        dynamic_loading=_dynamic_loading(raw.get("dynamic_loading", {})),
+        stdlib_only=schema.boolean(raw.get("stdlib_only", False), "stdlib_only"),
     )
 
 
-def _family_prefix(pattern: str) -> str:
-    # Families stay one level deep. ``**`` would silently turn implementation
-    # subpackages into peer architectural packages.
-    if not pattern.endswith(".*") or "*" in pattern[:-2]:
-        raise ValueError(f"package family root_pattern must end in one-level '.*': {pattern!r}")
-    return pattern[:-2]
-
-
-def _family_packages(
-    modules: dict[str, SourceModule],
-    policy: Policy,
-    policy_path: Path,
-) -> tuple[list[Package], list[Diagnostic]]:
-    packages = list(policy.packages)
-    diagnostics: list[Diagnostic] = []
-    for family in policy.package_families:
-        prefix = _family_prefix(family.root_pattern)
-        family_roots = sorted(
-            module.name
-            for module in modules.values()
-            if module.is_package
-            and module.name.startswith(f"{prefix}.")
-            and "." not in module.name[len(prefix) + 1 :]
+def _source_roots(value: object, root: Path) -> tuple[SourceRoot, ...]:
+    entries = schema.tables(value, "source_roots")
+    if not entries:
+        raise ConfigError("source_roots must not be empty")
+    source_roots = []
+    for index, entry in enumerate(entries):
+        where = f"source_roots[{index}]"
+        item = schema.table(entry, where, {"path", "module", "exclude"}, {"path", "module"})
+        exclude = schema.strings(item.get("exclude", []), f"{where}.exclude")
+        for pattern in exclude:
+            schema.repo_path(pattern.removesuffix("/**"), f"{where}.exclude")
+        source_roots.append(
+            SourceRoot(
+                path=root / schema.repo_path(item["path"], f"{where}.path"),
+                module=item["module"] and schema.module_name(item["module"], f"{where}.module"),
+                exclude=tuple(exclude),
+            )
         )
-        if not family_roots:
-            diagnostics.append(
-                Diagnostic(
-                    policy_path.as_posix(),
-                    0,
-                    "architecture-policy",
-                    f"package family {family.name!r} matches no first-party packages",
-                )
-            )
-        for package_root in family_roots:
-            try:
-                public_modules = frozenset(
-                    template.format(root=package_root) for template in family.public_modules
-                )
-            except (KeyError, ValueError) as exc:
-                raise ValueError(
-                    f"invalid public_modules template in package family {family.name!r}"
-                ) from exc
-            packages.append(
-                Package(
-                    name=f"{family.name}:{package_root.rsplit('.', 1)[-1]}",
-                    root=package_root,
-                    role=family.role,
-                    public_modules=public_modules,
-                )
-            )
-
-    return packages, diagnostics
+    return tuple(source_roots)
 
 
-def resolve_packages(
-    modules: dict[str, SourceModule],
-    policy: Policy,
-    policy_path: Path,
-) -> tuple[tuple[Package, ...], list[Diagnostic]]:
-    packages, diagnostics = _family_packages(modules, policy, policy_path)
-    roles = {role.name for role in policy.roles}
-    known_modules = set(modules)
-    seen_names: set[str] = set()
-    seen_roots: set[str] = set()
-    for package in packages:
-        if package.name in seen_names:
-            diagnostics.append(
-                Diagnostic(
-                    policy_path.as_posix(),
-                    0,
-                    "architecture-policy",
-                    f"duplicate package name {package.name!r}",
-                )
-            )
-        if package.root in seen_roots:
-            diagnostics.append(
-                Diagnostic(
-                    policy_path.as_posix(),
-                    0,
-                    "architecture-policy",
-                    f"duplicate package root {package.root!r}",
-                )
-            )
-        if package.root not in known_modules:
-            diagnostics.append(
-                Diagnostic(
-                    policy_path.as_posix(),
-                    0,
-                    "architecture-policy",
-                    f"package {package.name!r} has unknown root module {package.root!r}",
-                )
-            )
-        if package.role not in roles:
-            diagnostics.append(
-                Diagnostic(
-                    policy_path.as_posix(),
-                    0,
-                    "architecture-policy",
-                    f"package {package.name!r} has unknown role {package.role!r}",
-                )
-            )
-        for public_module in sorted(package.public_modules):
-            if public_module != package.root and not public_module.startswith(f"{package.root}."):
-                diagnostics.append(
-                    Diagnostic(
-                        policy_path.as_posix(),
-                        0,
-                        "architecture-policy",
-                        (
-                            f"package {package.name!r} exposes {public_module!r} "
-                            f"outside its root {package.root!r}"
-                        ),
-                    )
-                )
-            elif public_module not in known_modules:
-                diagnostics.append(
-                    Diagnostic(
-                        policy_path.as_posix(),
-                        0,
-                        "architecture-policy",
-                        (f"package {package.name!r} exposes unknown module {public_module!r}"),
-                    )
-                )
-        seen_names.add(package.name)
-        seen_roots.add(package.root)
-    diagnostics.extend(
-        Diagnostic(policy_path.as_posix(), 0, "architecture-policy", f"stale exact module reference {name!r}")
-        for name in sorted(policy.composition_roots | policy.standalone_modules | policy.dynamic_loading)
-        if name not in known_modules
+def _roles(value: object) -> dict[str, Role]:
+    entries = schema.mapping(value, "roles")
+    if not entries:
+        raise ConfigError("roles must not be empty")
+    roles = {}
+    for name, entry in entries.items():
+        where = f"roles.{name}"
+        schema.module_name(name, "role name")
+        item = schema.table(
+            entry, where, {"allowed_dependencies", "violation_guidance"}, {"allowed_dependencies"}
+        )
+        allowed = frozenset(schema.strings(item["allowed_dependencies"], f"{where}.allowed_dependencies"))
+        unknown = allowed - entries.keys()
+        if unknown:
+            raise ConfigError(f"{where} allows unknown role(s): {', '.join(sorted(unknown))}")
+        guidance = schema.text(item.get("violation_guidance", ""), f"{where}.violation_guidance")
+        roles[name] = Role(name, allowed, guidance)
+    return roles
+
+
+def _known_role(item: dict[str, Any], where: str, roles: dict[str, Role]) -> str:
+    role = schema.text(item["role"], f"{where}.role")
+    if role not in roles:
+        raise ConfigError(f"{where} has unknown role {role!r}")
+    return role
+
+
+def _package(entry: object, where: str, roles: dict[str, Role]) -> Package:
+    required = {"name", "root", "role", "public_modules"}
+    item = schema.table(entry, where, required | {"include_descendants"}, required)
+    root = schema.module_name(item["root"], f"{where}.root")
+    public = schema.module_names(item["public_modules"], f"{where}.public_modules")
+    outside = [name for name in public if name != root and not name.startswith(f"{root}.")]
+    if outside:
+        raise ConfigError(f"{where} exposes {outside[0]!r} outside its root {root!r}")
+    return Package(
+        name=schema.module_name(item["name"], f"{where}.name"),
+        root=root,
+        role=_known_role(item, where, roles),
+        public_modules=frozenset(public),
+        include_descendants=schema.boolean(
+            item.get("include_descendants", True), f"{where}.include_descendants"
+        ),
     )
-    diagnostics.extend(
-        Diagnostic(
-            policy_path.as_posix(),
-            0,
-            "architecture-policy",
-            f"public module {public!r} is owned by another package",
-        )
-        for package in packages
-        for public in package.public_modules
-        if owning_package(public, tuple(packages)) != package
+
+
+def _family(entry: object, where: str, roles: dict[str, Role]) -> PackageFamily:
+    item = schema.table(entry, where, {"name", "root_pattern", "role", "public_modules"})
+    pattern = schema.text(item["root_pattern"], f"{where}.root_pattern")
+    # One level only: a recursive wildcard would promote implementation subpackages to peers.
+    if not pattern.endswith(".*"):
+        raise ConfigError(f"{where}.root_pattern must end in a one-level '.*'")
+    prefix = schema.module_name(pattern.removesuffix(".*"), f"{where}.root_pattern")
+    templates = schema.strings(item["public_modules"], f"{where}.public_modules")
+    for template in templates:
+        schema.module_name(template.replace("{root}", prefix), f"{where}.public_modules")
+    return PackageFamily(
+        name=schema.module_name(item["name"], f"{where}.name"),
+        prefix=prefix,
+        role=_known_role(item, where, roles),
+        public_templates=tuple(templates),
     )
-    return tuple(packages), diagnostics
 
 
-def package_owns_module(package: Package, module: str) -> bool:
-    return module == package.root or (package.include_descendants and module.startswith(f"{package.root}."))
+def _unbounded_inbound_paths(value: object) -> frozenset[str]:
+    paths = set()
+    for path, entry in schema.mapping(value, "file_overrides").items():
+        where = f"file_overrides.{path!r}"
+        item = schema.table(entry, where, {"allow_unbounded_inbound_imports", "reason"})
+        if item["allow_unbounded_inbound_imports"] is not True:
+            raise ConfigError(f"{where}.allow_unbounded_inbound_imports must be true")
+        schema.reason(item["reason"], f"{where}.reason")
+        paths.add(schema.repo_path(path, "file_overrides key"))
+    return frozenset(paths)
 
 
-def owning_package(module: str, packages: tuple[Package, ...]) -> Package | None:
-    matches = [package for package in packages if package_owns_module(package, module)]
-    if not matches:
-        return None
-    return max(matches, key=lambda package: package.root.count("."))
-
-
-def classify_modules(
-    modules: dict[str, SourceModule],
-    packages: tuple[Package, ...],
-) -> tuple[dict[str, Package], list[Diagnostic]]:
-    classified: dict[str, Package] = {}
-    diagnostics: list[Diagnostic] = []
-    for module in modules.values():
-        package = owning_package(module.name, packages)
-        if package is not None:
-            classified[module.name] = package
-            continue
-        diagnostics.append(
-            Diagnostic(
-                module.path.as_posix(),
-                0,
-                "architecture-policy",
-                f"first-party module {module.name!r} is unclassified; assign one package",
-            )
-        )
-    return classified, diagnostics
-
-
-def public_surface_diagnostics(
-    modules: dict[str, SourceModule],
-    classified: dict[str, Package],
-    packages: tuple[Package, ...],
-    policy_path: Path,
-) -> list[Diagnostic]:
-    """Require the one conventional facade for every public multi-module package."""
-    owned: dict[str, int] = {}
-    for name in modules:
-        package = classified.get(name)
-        if package is not None:
-            owned[package.root] = owned.get(package.root, 0) + 1
-    return [
-        Diagnostic(
-            policy_path.as_posix(),
-            0,
-            "architecture-policy",
-            (
-                f"multi-module package {package.root!r} must expose exactly {package.root}.api; "
-                f"declared public modules: {', '.join(sorted(package.public_modules))}"
-            ),
-        )
-        for package in packages
-        if owned.get(package.root, 0) > 1
-        and package.public_modules
-        and package.public_modules != {f"{package.root}.api"}
-    ]
-
-
-def policy_cycle_diagnostics(policy: Policy, policy_path: Path) -> list[Diagnostic]:
-    """Reject unknown role references and cycles in the positive graph."""
-    roles = {role.name: role for role in policy.roles}
-    diagnostics = [
-        Diagnostic(
-            policy_path.as_posix(),
-            0,
-            "architecture-policy",
-            f"role {role.name!r} allows unknown role {name!r}",
-        )
-        for role in policy.roles
-        for name in sorted(role.allowed - roles.keys())
-    ]
-    if len(roles) != len(policy.roles):
-        diagnostics.append(
-            Diagnostic(
-                policy_path.as_posix(),
-                0,
-                "architecture-policy",
-                "role names must be unique",
-            )
-        )
-    visiting: list[str] = []
-    visited: set[str] = set()
-
-    def visit(name: str) -> None:
-        if name in visiting:
-            cycle = [*visiting[visiting.index(name) :], name]
-            diagnostics.append(
-                Diagnostic(
-                    policy_path.as_posix(),
-                    0,
-                    "architecture-cycle",
-                    f"allowed dependency graph contains {' -> '.join(cycle)}",
-                )
-            )
-            return
-        if name in visited or name not in roles:
-            return
-        visiting.append(name)
-        for target in sorted(roles[name].allowed - {name}):
-            visit(target)
-        visiting.pop()
-        visited.add(name)
-
-    for name in sorted(roles):
-        visit(name)
-    return diagnostics
+def _dynamic_loading(value: object) -> frozenset[str]:
+    modules = set()
+    for name, reason in schema.mapping(value, "dynamic_loading").items():
+        schema.reason(reason, f"dynamic_loading.{name}")
+        modules.add(schema.module_name(name, "dynamic_loading key"))
+    return frozenset(modules)

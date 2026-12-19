@@ -1,6 +1,6 @@
 [project]
 name = "architecture-boundaries"
-version = "1.0.0"
+version = "2.0.0"
 description = "Opinionated first-party import boundary checker for Python repositories."
 readme = "README.md"
 license = "MIT"
