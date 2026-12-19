@@ -71,9 +71,9 @@ public_modules = ["acme.adapter.api"]
 """
 
     def write(self, filename: str, source: str) -> None:
-        # Every facade must declare __all__; fixtures about other rules get an empty one.
+        # Every facade must declare __all__; fixtures about other rules export the one name they share.
         if filename.endswith("/api.py") and "__all__" not in source:
-            source += "__all__: list[str] = []\n"
+            source += '__all__ = ["Contract"]\n'
         path = self.root / filename
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding="utf-8")
@@ -518,6 +518,101 @@ reason = "Migrate caller with domain facade."
         )
         for filename in ("sibling", "domain/internal"):
             self.write(f"src/acme/{filename}.py", "FIRST = 1\nSECOND = 2\n")
+        self.assert_passes()
+
+    def test_other_packages_may_take_only_names_in_all(self) -> None:
+        self.write("src/acme/domain/api.py", "from .internal import Hidden, Shown\n__all__ = ['Shown']\n")
+        for source in (
+            "from acme.domain.api import Hidden\n",
+            "import acme.domain.api\nacme.domain.api.Hidden\n",
+            "from acme.domain import api\napi.Hidden()\n",
+            "from acme.domain import api as domain\nvalue = domain.Hidden.attribute\n",
+        ):
+            with self.subTest(source=source):
+                self.write("src/acme/adapter/internal.py", source)
+                line = source.count("\n")
+                output = self.assert_rejected(
+                    f"src/acme/adapter/internal.py:{line}: architecture-api-contract:"
+                )
+                self.assertIn("takes 'Hidden' from 'acme.domain.api'", output)
+        for source in (
+            "from acme.domain.api import Shown\n",
+            "from acme.domain import api\napi.Shown()\nprint(api.__name__)\n",
+        ):
+            with self.subTest(source=source):
+                self.write("src/acme/adapter/internal.py", source)
+                self.assert_passes()
+        self.write("src/acme/adapter/internal.py", "")
+        # The owning package and composition roots are not bound by the contract.
+        self.write("src/acme/domain/internal.py", "from .api import Hidden\n")
+        self.assert_passes()
+        self.policy = self.policy.replace("version = 2", 'version = 2\ncomposition_roots = ["acme.entry"]')
+        self.write("src/acme/entry.py", "from acme.domain.api import Hidden\n")
+        self.assert_passes()
+
+    def commit(self) -> None:
+        self.write("architecture.toml", self.policy)
+        for command in (
+            ["git", "add", "--all"],
+            [
+                "git",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "x",
+            ],
+        ):
+            subprocess.run(command, cwd=self.root, capture_output=True, check=True, env=self.git_env)  # noqa: S603 -- fixed commands in temporary repository
+
+    def test_package_line_budget_counts_code_and_holds_a_ceiling(self) -> None:
+        self.policy = self.policy.replace("version = 2", "version = 2\npackage_max_lines = 3")
+        self.write("src/acme/domain/internal.py", "# comment\n\nA = 1\nB = 2\n")
+        self.assert_passes()
+        self.write("src/acme/domain/internal.py", "A = 1\nB = 2\nC = 3\n")
+        output = self.assert_rejected("src/acme/domain/__init__.py: architecture-package-size:")
+        self.assertIn("package 'acme.domain' has 4 code lines; limit is 3", output)
+        entry = 'version=2\n[[package_lines]]\npackage="acme.domain"\nlines=5\nreason="Split out parsing."\n'
+        self.write("architecture-baseline.toml", entry)
+        self.assert_passes()
+        self.write("src/acme/domain/internal.py", "A = 1\nB = 2\nC = 3\nD = 4\n")
+        self.assert_passes()
+        self.write("src/acme/domain/internal.py", "A = 1\nB = 2\nC = 3\nD = 4\nE = 5\n")
+        self.assert_rejected("has 6 code lines; its recorded ceiling is 5")
+        self.write("src/acme/domain/internal.py", "")
+        self.assertIn("remove it", self.assert_rejected("architecture-baseline-stale"))
+        self.policy = self.policy.replace("package_max_lines = 3\n", "")
+        self.assert_rejected("package_lines entries require package_max_lines")
+
+    def test_package_line_ceilings_only_go_down(self) -> None:
+        self.policy = self.policy.replace("version = 2", "version = 2\npackage_max_lines = 3")
+        entry = 'version=2\n[[package_lines]]\npackage="acme.domain"\nlines=6\nreason="Split out parsing."\n'
+        self.write("src/acme/domain/internal.py", "A = 1\nB = 2\nC = 3\n")
+        self.write("architecture-baseline.toml", entry)
+        self.assert_passes()
+        self.commit()
+        self.assert_passes()
+        self.write("architecture-baseline.toml", entry.replace("lines=6", "lines=5"))
+        self.assert_passes()
+        self.write("architecture-baseline.toml", entry.replace("lines=6", "lines=7"))
+        output = self.assert_rejected("architecture-baseline.toml: architecture-ratchet:")
+        self.assertIn("ceiling for 'acme.domain' rose from 6 at HEAD to 7", output)
+        self.write("architecture-baseline.toml", entry)
+        self.policy = self.policy.replace("package_max_lines = 3", "package_max_lines = 4")
+        self.assert_rejected(
+            "architecture.toml: architecture-ratchet: package_max_lines rose from 3 at HEAD to 4"
+        )
+        self.policy = self.policy.replace("package_max_lines = 4", "package_max_lines = 3")
+        # A second package cannot buy its way past a limit that was already in force.
+        self.write("src/acme/adapter/internal.py", "A = 1\nB = 2\nC = 3\n")
+        second = '[[package_lines]]\npackage="acme.adapter"\nlines=9\nreason="Later."\n'
+        self.write("architecture-baseline.toml", entry + second)
+        self.assert_rejected("new ceiling for 'acme.adapter', which had none at HEAD")
+        # Lowering the limit is the one event that may bring new packages into the baseline.
+        self.write("src/acme/adapter/internal.py", "A = 1\nB = 2\n")
+        self.policy = self.policy.replace("package_max_lines = 3", "package_max_lines = 2")
         self.assert_passes()
 
     def test_api_budget_counts_declared_exports(self) -> None:

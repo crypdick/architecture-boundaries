@@ -12,10 +12,11 @@ from .budgets import check_inbound_budgets
 from .cycles import package_cycles, role_cycles
 from .diagnostics import ConfigError, Diagnostic
 from .discovery import discover_modules
-from .facades import check_facades, check_star_imports
+from .facades import check_api_widths, check_contracts, check_star_imports, read_facades
 from .imports import scan_imports
 from .ownership import resolve_ownership
 from .policy import load_policy
+from .sizes import check_package_sizes
 from .standalone import check_import_limits
 
 __all__ = ["ConfigError", "Diagnostic", "check_architecture", "main"]
@@ -45,7 +46,11 @@ def check_architecture(root: Path, policy_path: Path, baseline_path: Path) -> li
         diagnostics.extend(unrecorded_violations(find_violations(dependencies, policy), baseline, policy))
         diagnostics.extend(check_inbound_budgets(policy, modules, dependencies, baseline))
         diagnostics.extend(check_star_imports(modules, imports))
-        diagnostics.extend(check_facades(policy, modules, ownership, baseline))
+        exports, facade_findings = read_facades(modules, ownership)
+        diagnostics.extend(facade_findings)
+        diagnostics.extend(check_contracts(policy, modules, ownership, imports, exports))
+        diagnostics.extend(check_api_widths(policy, modules, exports, baseline))
+        diagnostics.extend(check_package_sizes(policy, modules, ownership, baseline))
     return sorted({_relative_to(root, diagnostic) for diagnostic in diagnostics})
 
 

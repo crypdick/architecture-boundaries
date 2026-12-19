@@ -19,6 +19,7 @@ _OPTIONAL = {
     "default_violation_guidance",
     "root_module_max_inbound_importers",
     "api_max_exports",
+    "package_max_lines",
     "file_overrides",
     "check_package_cycles",
     "standalone_modules",
@@ -75,6 +76,7 @@ class Policy:
     inbound_importer_limit: int | None
     unbounded_inbound_paths: frozenset[str]
     api_export_limit: int | None
+    package_line_limit: int | None
     check_package_cycles: bool
     standalone_modules: frozenset[str]
     dynamic_loading: frozenset[str]
@@ -94,6 +96,9 @@ def load_policy(root: Path, path: Path) -> Policy:
     api_limit = raw.get("api_max_exports")
     if api_limit is not None:
         schema.positive_int(api_limit, "api_max_exports")
+    line_limit = raw.get("package_max_lines")
+    if line_limit is not None:
+        schema.positive_int(line_limit, "package_max_lines")
     return Policy(
         root=root,
         path=path,
@@ -116,6 +121,7 @@ def load_policy(root: Path, path: Path) -> Policy:
         inbound_importer_limit=limit,
         unbounded_inbound_paths=unbounded,
         api_export_limit=api_limit,
+        package_line_limit=line_limit,
         check_package_cycles=schema.boolean(raw.get("check_package_cycles", False), "check_package_cycles"),
         standalone_modules=frozenset(
             schema.module_names(raw.get("standalone_modules", []), "standalone_modules")

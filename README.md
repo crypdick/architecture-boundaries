@@ -1,9 +1,30 @@
 # architecture-boundaries
 
-Checks first-party Python imports against a positive policy in `architecture.toml`.
-Every module has one owning package, every package has one role, and every
-cross-package import must pass two independent gates: the target is a declared
-public module, and the importer's role may depend on the target's role.
+A commit gate that keeps coding agents from tangling a Python codebase.
+
+## Objectives
+
+Agents write code faster than anyone reviews its structure. Left alone, they import
+whatever is nearest, and a codebase becomes one mass that can only be changed as a
+whole. This tool exists to prevent that, with two goals:
+
+1. **Force packages to talk through small, declared APIs.** No reaching into another
+   package's internals, by any route.
+2. **Keep every package replaceable.** A package should be something you can delete
+   and rewrite behind its API without touching the rest of the repository.
+
+Constraint is the point. Where a rule could be an option, it is a rule. Where code
+could be exempted line by line, it cannot. The checker prefers rejecting unusual
+code to guessing what it does: an agent that hits a finding should restructure the
+code, not find a spelling the checker misses.
+
+## How it works
+
+Every module has one owning package and every package has one role, declared in
+`architecture.toml`. Every cross-package import must pass two independent gates: the
+target is the package's declared public module, and the importer's role may depend
+on the target's role. Budgets then cap how wide each API and how large each package
+may grow.
 
 Requires Python 3.11+ and Git. No third-party runtime dependencies.
 
@@ -14,14 +35,14 @@ Add the hook to `prek.toml`, pinned to a release tag:
 ```toml
 [[repos]]
 repo = "https://github.com/crypdick/architecture-boundaries"
-rev = "v3.0.0"
+rev = "v4.0.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
 
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+https://github.com/crypdick/architecture-boundaries@v3.0.0" architecture-boundaries
+uvx --from "git+https://github.com/crypdick/architecture-boundaries@v4.0.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
@@ -44,8 +65,14 @@ These are rules, not options.
 - **Facades declare their surface.** Every `<package>.api` assigns `__all__` exactly
   once, at top level, to a literal list or tuple of distinct strings. Extending,
   recomputing, or reading it elsewhere in the module fails.
+- **`__all__` is the contract.** Another package may take only names a facade lists
+  in `__all__`, whether by `from pkg.api import name` or by attribute access. The
+  owning package and composition roots are exempt.
 - **Facades stay narrow.** With `api_max_exports` set, `__all__` may hold at most
   that many names. No package gets its own limit.
+- **Packages stay small.** With `package_max_lines` set, a package may hold at most
+  that many code lines. An oversized package gets a recorded ceiling, and neither
+  the limit nor any ceiling may rise above what Git history holds.
 - **No star imports.** `from x import *` fails in every scanned module, whatever
   it imports from.
 - **Same-role peers are strangers.** Cross-package imports between packages of
@@ -94,6 +121,10 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
   each package's public `<root>.api` module; a single-module package exposing its
   own root is not counted. Omitting the field disables the budget, not the
   `__all__` requirement.
+- `package_max_lines`: optional positive integer. Limits the code lines in the
+  modules each package owns; a nested package with its own declaration counts
+  separately. A code line is any line that is neither blank nor only a comment, so
+  docstrings count. Omitting the field disables the budget.
 - `standalone_modules`: optional exact module list. These may import only the
   standard library: no first-party siblings, no third-party packages.
 - `stdlib_only`: optional boolean, default false. Every scanned module may import
@@ -130,14 +161,29 @@ reason = "Move shared consumers into their owning packages."
 module = "app.core.api"
 count = 64
 reason = "Split the scheduling names into their own package."
+
+[[package_lines]]
+package = "app.core"
+lines = 6200
+reason = "Extract the scheduler into its own package."
 ```
 
-Budget entries record the exact current count of one over-budget module. Growth
-fails; a lower count or a module back under its limit makes the entry stale.
+Importer and export entries record the exact current count of one over-budget
+module. Growth fails; a lower count or a module back under its limit makes the
+entry stale.
 
-A missing baseline file means zero allowed debt. Review policy and baseline edits
-in code review: a current-tree check cannot stop someone from widening both in
-one commit.
+A `package_lines` entry is a ceiling, not an exact count, because line counts move
+with every commit. The package may hold up to that many lines; the entry is stale
+only once the package is back under the limit. Ceilings are a one-way ratchet:
+the checker reads `architecture.toml` and the baseline at `HEAD`, `main`, and
+`origin/main`, and fails if `package_max_lines` or any ceiling is higher than at
+any of them, or if a package gains a ceiling while the limit is unchanged. Lower a
+ceiling whenever a package shrinks. Lowering the limit is the only change that may
+add entries.
+
+A missing baseline file means zero allowed debt. Outside the line ratchet, review
+policy and baseline edits in code review: a current-tree check cannot stop someone
+from widening both in one commit.
 
 ## Limits
 
@@ -154,10 +200,10 @@ the import.
 
 It doesn't see `sys.modules[...]` lookups, `getattr` with a computed name, modules
 reached through an alias assigned from an import, computed dynamic targets,
-reassigned callables, reflection, subprocesses, or data-file access. It checks
-module surfaces, not which exported symbols an importer uses: a name a facade binds
-but leaves out of `__all__` can still be imported. It does not check that the names
-in `__all__` exist, and does not see names added through `globals()` or a module
+reassigned callables, reflection, subprocesses, or data-file access. The `__all__`
+contract covers `from` imports and attribute chains on a facade, not names fetched
+with `getattr` or passed around as objects. It does not check that the names in
+`__all__` exist, and does not see names added through `globals()` or a module
 `__getattr__`. Code outside the configured source roots is not checked.
 
 ## Develop
