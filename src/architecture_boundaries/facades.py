@@ -1,4 +1,4 @@
-"""Keep every surface explicit: no star imports, one literal ``__all__`` per facade, bounded width."""
+"""Keep every surface explicit: no star imports, and ``__all__`` as each facade's whole contract."""
 
 from __future__ import annotations
 
@@ -13,6 +13,9 @@ if TYPE_CHECKING:
     from .imports import ModuleImports
     from .ownership import Ownership
     from .policy import Policy
+
+Exports = dict[str, frozenset[str] | None]
+"""Declared names of each ``<package>.api`` facade; ``None`` when its ``__all__`` cannot be trusted."""
 
 
 def check_star_imports(
@@ -32,61 +35,98 @@ def check_star_imports(
     ]
 
 
-def check_facades(
-    policy: Policy,
-    modules: dict[str, SourceModule],
-    ownership: Ownership,
-    baseline: Baseline,
-) -> list[Diagnostic]:
-    """Require a literal ``__all__`` in every ``<package>.api`` and hold its length to the budget."""
-    limit = policy.api_export_limit
-    baseline_path = baseline.path.as_posix()
+def read_facades(modules: dict[str, SourceModule], ownership: Ownership) -> tuple[Exports, list[Diagnostic]]:
+    """Read ``__all__`` from every ``<package>.api``, reporting any that is not one literal list."""
+    exports: Exports = {}
     diagnostics: list[Diagnostic] = []
-    if limit is None and baseline.api_exports:
-        message = "api_exports entries require api_max_exports in the policy"
-        diagnostics.append(Diagnostic(baseline_path, 0, "architecture-policy", message))
-
-    over: dict[str, int] = {}
-    # A facade whose exports cannot be counted is neither over budget nor proof that its entry is stale.
-    uncountable: set[str] = set()
     for package in ownership.packages:
         name = f"{package.root}.api"
         if name not in package.public_modules:
             continue
-        path = modules[name].path.as_posix()
+        path = modules[name].path
         try:
-            tree = ast.parse(modules[name].path.read_text(encoding="utf-8"))
+            tree = ast.parse(path.read_text(encoding="utf-8"))
         except (SyntaxError, ValueError):
             # The import scan already reported the parse failure.
-            uncountable.add(name)
+            exports[name] = None
             continue
-        count, problems = _declared_exports(tree)
+        names, problems = _declared_exports(tree)
+        exports[name] = names
         diagnostics.extend(
-            Diagnostic(path, line, "architecture-api-all", message) for line, message in problems
+            Diagnostic(path.as_posix(), line, "architecture-api-all", message) for line, message in problems
         )
-        if count is None:
-            uncountable.add(name)
-        elif limit is not None and count > limit:
-            over[name] = count
-            recorded = baseline.api_exports.get(name)
-            if recorded is None or count > recorded:
-                message = f"api module {name!r} exports {count} names; limit is {limit}"
-                diagnostics.append(Diagnostic(path, 0, "architecture-api-width", message))
-            elif count < recorded:
-                message = (
-                    f"api-export entry {name!r} records {recorded} names "
-                    f"but source now exports {count}; shrink the entry"
-                )
-                diagnostics.append(Diagnostic(baseline_path, 0, "architecture-baseline-stale", message))
-    if limit is not None:
-        for name in baseline.api_exports.keys() - over.keys() - uncountable:
-            message = f"api-export entry {name!r} no longer exceeds the {limit}-name limit; remove it"
-            diagnostics.append(Diagnostic(baseline_path, 0, "architecture-baseline-stale", message))
+    return exports, diagnostics
+
+
+def check_contracts(
+    policy: Policy,
+    modules: dict[str, SourceModule],
+    ownership: Ownership,
+    imports: dict[str, ModuleImports],
+    exports: Exports,
+) -> list[Diagnostic]:
+    """Reject another package taking a name its facade does not list in ``__all__``."""
+    diagnostics: list[Diagnostic] = []
+    for importer, found in imports.items():
+        if importer in policy.composition_roots:
+            continue
+        for use in found.symbol_uses:
+            declared = exports.get(use.module)
+            if (
+                declared is None
+                or use.name in declared
+                or (use.name.startswith("__") and use.name.endswith("__"))
+                or ownership.owners[importer] == ownership.owners[use.module]
+            ):
+                continue
+            message = (
+                f"{importer!r} takes {use.name!r} from {use.module!r}, which does not list it in __all__ "
+                "-- use an exported name, or add this one to __all__ if it belongs in the contract"
+            )
+            diagnostics.append(
+                Diagnostic(modules[importer].path.as_posix(), use.line, "architecture-api-contract", message)
+            )
     return diagnostics
 
 
-def _declared_exports(tree: ast.Module) -> tuple[int | None, list[tuple[int, str]]]:
-    """Return the facade's export count, or the reasons its ``__all__`` cannot be trusted.
+def check_api_widths(
+    policy: Policy, modules: dict[str, SourceModule], exports: Exports, baseline: Baseline
+) -> list[Diagnostic]:
+    """Hold the length of each facade's ``__all__`` to the budget or its recorded debt."""
+    limit = policy.api_export_limit
+    baseline_path = baseline.path.as_posix()
+    if limit is None:
+        if not baseline.api_exports:
+            return []
+        message = "api_exports entries require api_max_exports in the policy"
+        return [Diagnostic(baseline_path, 0, "architecture-policy", message)]
+
+    diagnostics: list[Diagnostic] = []
+    counts = {name: len(names) for name, names in exports.items() if names is not None}
+    over = {name: count for name, count in counts.items() if count > limit}
+    for name, count in over.items():
+        recorded = baseline.api_exports.get(name)
+        if recorded is None or count > recorded:
+            message = f"api module {name!r} exports {count} names; limit is {limit}"
+            diagnostics.append(
+                Diagnostic(modules[name].path.as_posix(), 0, "architecture-api-width", message)
+            )
+        elif count < recorded:
+            message = (
+                f"api-export entry {name!r} records {recorded} names "
+                f"but source now exports {count}; shrink the entry"
+            )
+            diagnostics.append(Diagnostic(baseline_path, 0, "architecture-baseline-stale", message))
+    # A facade whose exports cannot be counted is not proof that its entry is stale.
+    uncountable = exports.keys() - counts.keys()
+    for name in baseline.api_exports.keys() - over.keys() - uncountable:
+        message = f"api-export entry {name!r} no longer exceeds the {limit}-name limit; remove it"
+        diagnostics.append(Diagnostic(baseline_path, 0, "architecture-baseline-stale", message))
+    return diagnostics
+
+
+def _declared_exports(tree: ast.Module) -> tuple[frozenset[str] | None, list[tuple[int, str]]]:
+    """Return the facade's exported names, or the reasons its ``__all__`` cannot be trusted.
 
     The one accepted form is a single top-level assignment of a list or tuple of
     distinct string literals. Any other mention of ``__all__`` could change the
@@ -97,18 +137,19 @@ def _declared_exports(tree: ast.Module) -> tuple[int | None, list[tuple[int, str
         for statement in tree.body
         if (
             isinstance(statement, ast.Assign)
-            and _is_all(statement.targets[0])
             and len(statement.targets) == 1
+            and _is_all(statement.targets[0])
         )
         or (isinstance(statement, ast.AnnAssign) and _is_all(statement.target))
     ]
     if not definitions:
         return None, [(0, "api module must define __all__ as a literal list of the names it exports")]
     definition = definitions[0]
+    target = definition.targets[0] if isinstance(definition, ast.Assign) else definition.target
     problems = [
         (node.lineno, "__all__ must be assigned once and never modified or read")
         for node in ast.walk(tree)
-        if isinstance(node, ast.Name) and _is_all(node) and node is not _target(definition)
+        if isinstance(node, ast.Name) and _is_all(node) and node is not target
     ]
     names = _string_literals(definition.value)
     if names is None:
@@ -117,7 +158,7 @@ def _declared_exports(tree: ast.Module) -> tuple[int | None, list[tuple[int, str
         problems.append((definition.lineno, "__all__ lists a name more than once"))
     if names is None or problems:
         return None, sorted(set(problems))
-    return len(names), []
+    return frozenset(names), []
 
 
 def _string_literals(value: ast.expr | None) -> list[str] | None:
@@ -133,7 +174,3 @@ def _string_literals(value: ast.expr | None) -> list[str] | None:
 
 def _is_all(node: ast.AST) -> bool:
     return isinstance(node, ast.Name) and node.id == "__all__"
-
-
-def _target(definition: ast.Assign | ast.AnnAssign) -> ast.expr:
-    return definition.targets[0] if isinstance(definition, ast.Assign) else definition.target

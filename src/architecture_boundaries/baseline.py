@@ -31,6 +31,8 @@ class Baseline:
     """Recorded imports per key, as a multiset: one entry per occurrence in source."""
     inbound_importers: dict[str, int] = field(default_factory=dict)
     """Recorded importer count for each over-budget root module, by repository-relative path."""
+    package_lines: dict[str, int] = field(default_factory=dict)
+    """Ceiling on code lines for each over-budget package, by package root."""
     api_exports: dict[str, int] = field(default_factory=dict)
     """Recorded exported-name count for each over-budget ``api`` module, by module name."""
 
@@ -43,7 +45,7 @@ def load_baseline(path: Path) -> Baseline:
     raw = schema.table(
         schema.load_toml(path),
         "baseline",
-        {"version", "violations", "root_module_inbound_imports", "api_exports"},
+        {"version", "violations", "root_module_inbound_imports", "api_exports", "package_lines"},
         {"version"},
     )
     schema.version(raw, "baseline")
@@ -70,6 +72,14 @@ def load_baseline(path: Path) -> Baseline:
         if module in baseline.api_exports:
             raise ConfigError(f"duplicate api-export entry {module!r}")
         baseline.api_exports[module] = schema.positive_int(item["count"], f"{where}.count")
+    for index, entry in enumerate(schema.tables(raw.get("package_lines", []), "package_lines")):
+        where = f"package_lines[{index}]"
+        item = schema.table(entry, where, {"package", "lines", "reason"})
+        schema.reason(item["reason"], f"{where}.reason")
+        package = schema.module_name(item["package"], f"{where}.package")
+        if package in baseline.package_lines:
+            raise ConfigError(f"duplicate package-lines entry {package!r}")
+        baseline.package_lines[package] = schema.positive_int(item["lines"], f"{where}.lines")
     return baseline
 
 

@@ -49,11 +49,21 @@ class FirstPartyImport:
     kind: ImportKind
 
 
+@dataclass(frozen=True, order=True)
+class SymbolUse:
+    """A name taken from a scanned module, by ``from`` import or by attribute access."""
+
+    line: int
+    module: str
+    name: str
+
+
 @dataclass(frozen=True)
 class ModuleImports:
     statements: tuple[Statement, ...]
     loader_calls: tuple[LoaderCall, ...]
     first_party: tuple[FirstPartyImport, ...]
+    symbol_uses: tuple[SymbolUse, ...]
 
 
 def scan_imports(modules: dict[str, SourceModule]) -> tuple[dict[str, ModuleImports], list[Diagnostic]]:
@@ -78,7 +88,10 @@ def scan_imports(modules: dict[str, SourceModule]) -> tuple[dict[str, ModuleImpo
             if target not in imported
         ]
         scanned[module.name] = ModuleImports(
-            tuple(visitor.statements), tuple(visitor.loader_calls), (*visitor.first_party, *reached)
+            tuple(visitor.statements),
+            tuple(visitor.loader_calls),
+            (*visitor.first_party, *reached),
+            tuple(sorted(SymbolUse(*use) for use in visitor.symbol_uses)),
         )
     return scanned, diagnostics
 
@@ -158,6 +171,8 @@ class _ImportVisitor(ast.NodeVisitor):
         self.first_party: list[FirstPartyImport] = []
         self.reached: set[tuple[int, str]] = set()
         """Line and module of each attribute chain that lands in a scanned module."""
+        self.symbol_uses: set[tuple[int, str, str]] = set()
+        """Line, module, and name of each symbol taken from a scanned module."""
 
     def _add(self, target: str, line: int) -> None:
         if target.partition(".")[0] in self._first_party_roots:
@@ -191,7 +206,12 @@ class _ImportVisitor(ast.NodeVisitor):
         targets = set()
         for alias in node.names:
             submodule = f"{base}.{alias.name}"
-            targets.add(submodule if alias.name != "*" and submodule in self._importable else base)
+            if alias.name != "*" and submodule in self._importable:
+                targets.add(submodule)
+                continue
+            targets.add(base)
+            if alias.name != "*":
+                self.symbol_uses.add((node.lineno, base, alias.name))
         for target in sorted(targets):
             self._add(target, node.lineno)
 
@@ -204,6 +224,9 @@ class _ImportVisitor(ast.NodeVisitor):
             module = next((prefix for prefix in prefixes if prefix in self._modules), None)
             if module is not None:
                 self.reached.add((node.lineno, module))
+                depth = module.count(".") + 1
+                if len(parts) > depth:
+                    self.symbol_uses.add((node.lineno, module, parts[depth]))
         # Only the whole chain names the module reached; its inner links name parents.
         root: ast.expr = node
         while isinstance(root, ast.Attribute):
