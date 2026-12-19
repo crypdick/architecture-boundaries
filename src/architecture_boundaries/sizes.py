@@ -8,7 +8,7 @@ import tomllib
 from collections import Counter
 from typing import TYPE_CHECKING, Any
 
-from .diagnostics import Diagnostic
+from .diagnostics import ConfigError, Diagnostic
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -30,18 +30,19 @@ def check_package_sizes(
 ) -> list[Diagnostic]:
     limit = policy.package_line_limit
     baseline_path = baseline.path.as_posix()
+    # The ratchet runs even with the budget unset, or deleting the field would escape it.
+    diagnostics = _ratchet_findings(policy, baseline)
     if limit is None:
-        if not baseline.package_lines:
-            return []
-        message = "package_lines entries require package_max_lines in the policy"
-        return [Diagnostic(baseline_path, 0, "architecture-policy", message)]
+        if baseline.package_lines:
+            message = "package_lines entries require package_max_lines in the policy"
+            diagnostics.append(Diagnostic(baseline_path, 0, "architecture-policy", message))
+        return diagnostics
 
     lines: Counter[str] = Counter()
     for name, module in modules.items():
         lines[ownership.owners[name].root] += _code_lines(module.path)
     over = {root: count for root, count in lines.items() if count > limit}
 
-    diagnostics: list[Diagnostic] = []
     for root, count in sorted(over.items()):
         ceiling = baseline.package_lines.get(root)
         if ceiling is not None and count <= ceiling:
@@ -55,7 +56,6 @@ def check_package_sizes(
     for root in sorted(baseline.package_lines.keys() - over.keys()):
         message = f"package-lines entry {root!r} no longer exceeds the {limit}-line limit; remove it"
         diagnostics.append(Diagnostic(baseline_path, 0, "architecture-baseline-stale", message))
-    diagnostics.extend(_ratchet_findings(policy, baseline, limit))
     return diagnostics
 
 
@@ -65,40 +65,49 @@ def _code_lines(path: Path) -> int:
     return sum(1 for line in text.splitlines() if (stripped := line.strip()) and not stripped.startswith("#"))
 
 
-def _ratchet_findings(policy: Policy, baseline: Baseline, limit: int) -> list[Diagnostic]:
-    """Reject a limit or ceiling looser than any committed one.
+def _ratchet_findings(policy: Policy, baseline: Baseline) -> list[Diagnostic]:
+    """Reject a budget looser than any committed one.
 
-    Without this, growing past a ceiling is fixed by editing the ceiling.
+    Without this, growing past a ceiling is fixed by editing the ceiling. The
+    total of all ceilings is held, not each one, so renaming or splitting an
+    oversized package stays possible: its debt moves with the code.
     """
+    limit = policy.package_line_limit
+    if limit is not None and not (
+        policy.path.is_relative_to(policy.root) and baseline.path.is_relative_to(policy.root)
+    ):
+        raise ConfigError("package_max_lines needs the policy and baseline inside the repository")
+    total = sum(baseline.package_lines.values())
     diagnostics: list[Diagnostic] = []
     for ref in _RATCHET_REFS:
-        committed_policy = _committed_toml(policy.root, policy.path, ref)
-        committed_limit = _positive_int(committed_policy.get("package_max_lines"))
+        committed_limit = _positive_int(
+            _committed_toml(policy.root, policy.path, ref).get("package_max_lines")
+        )
         if committed_limit is None:
             # The budget was not in force at this ref, so there is nothing to hold to.
             continue
-        if limit > committed_limit:
-            message = (
-                f"package_max_lines rose from {committed_limit} at {ref} to {limit}; the limit only goes down"
-            )
+        if limit is None or limit > committed_limit:
+            now = "is now unset" if limit is None else f"rose to {limit}"
+            message = f"package_max_lines was {committed_limit} at {ref} and {now}; the limit only goes down"
             diagnostics.append(Diagnostic(policy.path.as_posix(), 0, "architecture-ratchet", message))
+            continue
         committed = {
             entry["package"]: lines
             for entry in _tables(_committed_toml(policy.root, baseline.path, ref).get("package_lines"))
             if isinstance(entry.get("package"), str) and (lines := _positive_int(entry.get("lines")))
         }
-        for root, ceiling in sorted(baseline.package_lines.items()):
-            was = committed.get(root)
-            if was is not None and ceiling > was:
-                message = f"ceiling for {root!r} rose from {was} at {ref} to {ceiling}; ceilings only go down"
-            elif was is None and limit == committed_limit:
-                # A new entry is legitimate only when a lowered limit newly covers the package.
-                message = (
-                    f"new ceiling for {root!r}, which had none at {ref} under the same limit; "
-                    "a package may not grow past the limit"
-                )
-            else:
-                continue
+        # A lowered limit newly covers packages that were legal before, each no larger than the old limit.
+        newly_covered = sum(
+            ceiling
+            for root, ceiling in baseline.package_lines.items()
+            if root not in committed and limit < committed_limit and ceiling <= committed_limit
+        )
+        allowed = sum(committed.values()) + newly_covered
+        if total > allowed:
+            message = (
+                f"package-line ceilings total {total}, above the {allowed} allowed by {ref}; "
+                "ceilings may move between packages but their total only goes down"
+            )
             diagnostics.append(Diagnostic(baseline.path.as_posix(), 0, "architecture-ratchet", message))
     return diagnostics
 
@@ -110,7 +119,8 @@ def _committed_toml(root: Path, path: Path, ref: str) -> dict[str, Any]:
     # A hook's inherited GIT_* variables must not redirect the lookup to the invoking repository.
     env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     result = subprocess.run(  # noqa: S603 -- fixed Git read with no shell
-        ["git", "show", f"{ref}:{path.relative_to(root).as_posix()}"],  # noqa: S607 -- Git is required on PATH
+        # The ./ prefix resolves from the checked root, which may sit below the repository top.
+        ["git", "show", f"{ref}:./{path.relative_to(root).as_posix()}"],  # noqa: S607 -- Git is required on PATH
         cwd=root,
         env=env,
         check=False,

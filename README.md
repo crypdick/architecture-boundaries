@@ -35,14 +35,14 @@ Add the hook to `prek.toml`, pinned to a release tag:
 ```toml
 [[repos]]
 repo = "https://github.com/crypdick/architecture-boundaries"
-rev = "v4.0.0"
+rev = "v4.1.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
 
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+https://github.com/crypdick/architecture-boundaries@v4.0.0" architecture-boundaries
+uvx --from "git+https://github.com/crypdick/architecture-boundaries@v4.1.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
@@ -174,12 +174,14 @@ entry stale.
 
 A `package_lines` entry is a ceiling, not an exact count, because line counts move
 with every commit. The package may hold up to that many lines; the entry is stale
-only once the package is back under the limit. Ceilings are a one-way ratchet:
+only once the package is back under the limit. The budget is a one-way ratchet:
 the checker reads `architecture.toml` and the baseline at `HEAD`, `main`, and
-`origin/main`, and fails if `package_max_lines` or any ceiling is higher than at
-any of them, or if a package gains a ceiling while the limit is unchanged. Lower a
-ceiling whenever a package shrinks. Lowering the limit is the only change that may
-add entries.
+`origin/main`, and fails if `package_max_lines` is higher than at any of them or
+has been removed, or if the ceilings add up to more than they did there. The total
+is held, not each ceiling, so renaming or splitting an oversized package passes:
+its debt moves with the code. Lowering the limit may add entries for packages it
+newly covers, each no higher than the old limit. The only way to raise the total
+is a human committing with `--no-verify`.
 
 A missing baseline file means zero allowed debt. Outside the line ratchet, review
 policy and baseline edits in code review: a current-tree check cannot stop someone
