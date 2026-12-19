@@ -14,14 +14,14 @@ Add the hook to `prek.toml`, pinned to a release tag:
 ```toml
 [[repos]]
 repo = "ssh://git@github.com/crypdick/architecture-boundaries"
-rev = "v1.0.0"
+rev = "v2.0.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
 
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+ssh://git@github.com/crypdick/architecture-boundaries@v1.0.0" architecture-boundaries
+uvx --from "git+ssh://git@github.com/crypdick/architecture-boundaries@v2.0.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
@@ -80,7 +80,7 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
   Omitting it disables the budget.
 - `file_overrides`: optional table keyed by exact repository-relative path. Each
   entry holds `allow_unbounded_inbound_imports = true` and a nonempty `reason`.
-  Overrides never relax outbound rules.
+  Overrides need the budget enabled and never relax outbound rules.
 - `standalone_modules`: optional exact module list. These may import only the
   standard library: no first-party siblings, no third-party packages.
 - `stdlib_only`: optional boolean, default false. Every scanned module may import

@@ -1,61 +1,62 @@
-"""Optional standalone-script and stdlib-only import constraints."""
+"""Third-party and dynamic-loading limits: ``stdlib_only`` and ``standalone_modules``."""
 
 from __future__ import annotations
 
 import sys
 from typing import TYPE_CHECKING
 
-from .policy import Diagnostic, Policy, SourceModule
+from .diagnostics import Diagnostic
 
 if TYPE_CHECKING:
-    from .imports import ImportFacts
+    from .discovery import SourceModule
+    from .imports import ModuleImports
+    from .policy import Policy
+
+_STDLIB = sys.stdlib_module_names
 
 
-def check_scripts(
-    modules: dict[str, SourceModule], facts: dict[str, ImportFacts], policy: Policy
+def check_import_limits(
+    policy: Policy,
+    modules: dict[str, SourceModule],
+    imports: dict[str, ModuleImports],
 ) -> list[Diagnostic]:
-    first_party = {name.split(".")[0] for name in modules}
-    local_names = first_party | {module.path.stem for module in modules.values()}
+    first_party = {name.partition(".")[0] for name in modules}
+    # A standalone script runs with its own directory first on sys.path, so any
+    # local file name can shadow the stdlib module it appears to import.
+    shadowing = first_party | {module.path.stem for module in modules.values()}
     diagnostics: list[Diagnostic] = []
-    for name, analysis in facts.items():
-        standalone = name in policy.standalone_modules
-        allow_dynamic = name in policy.dynamic_loading
+    for name, found in imports.items():
         path = modules[name].path.as_posix()
-        for line, target in analysis.static:
-            top = target.split(".")[0]
-            if (standalone and (top not in sys.stdlib_module_names or top in local_names)) or (
-                policy.stdlib_only
-                and not target.startswith(".")
-                and top not in sys.stdlib_module_names
-                and top not in first_party
-            ):
-                diagnostics.append(
-                    Diagnostic(
-                        path,
-                        line,
-                        "architecture-script",
-                        f"{target!r} is not an independent stdlib import -- keep scripts standalone; "
-                        "test public entry points through the CLI or approved loader",
-                    )
+        standalone = name in policy.standalone_modules
+        for statement in found.statements:
+            top = statement.target.partition(".")[0]
+            if standalone:
+                # A relative import has an empty top-level name, so it is rejected too.
+                allowed = top in _STDLIB and top not in shadowing
+            elif policy.stdlib_only:
+                allowed = statement.target.startswith(".") or top in _STDLIB or top in first_party
+            else:
+                allowed = True
+            if not allowed:
+                message = (
+                    f"{statement.target!r} is not an independent stdlib import -- keep scripts standalone; "
+                    "test public entry points through the CLI or approved loader"
                 )
-        if not allow_dynamic and (standalone or policy.stdlib_only):
+                diagnostics.append(Diagnostic(path, statement.line, "architecture-script", message))
+
+        if name in policy.dynamic_loading:
+            if not found.loader_calls:
+                message = "module no longer loads scripts -- remove its dynamic_loading exception"
+                diagnostics.append(Diagnostic(path, 0, "architecture-stale", message))
+        elif standalone or policy.stdlib_only:
             diagnostics.extend(
                 Diagnostic(
                     path,
-                    line,
+                    call.line,
                     "architecture-dynamic",
-                    f"{loader} loads code "
-                    "-- use static stdlib imports; only registered test harnesses may load scripts",
+                    f"{call.loader} loads code -- use static stdlib imports; "
+                    "only registered test harnesses may load scripts",
                 )
-                for line, loader in analysis.loaders
-            )
-        elif allow_dynamic and not analysis.loaders:
-            diagnostics.append(
-                Diagnostic(
-                    path,
-                    0,
-                    "architecture-stale",
-                    "module no longer loads scripts -- remove its dynamic_loading exception",
-                )
+                for call in found.loader_calls
             )
     return diagnostics

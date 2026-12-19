@@ -3,105 +3,70 @@
 from __future__ import annotations
 
 import argparse
-import subprocess
+from dataclasses import replace
 from pathlib import Path
 
-from .baseline import compare_baseline, load_baseline
-from .budgets import compare_root_module_inbound_import_baseline, root_module_inbound_importer_counts
-from .cycles import check_cycles
+from .baseline import load_baseline, unrecorded_violations
+from .boundaries import collect_dependencies, find_violations
+from .budgets import check_inbound_budgets
+from .cycles import package_cycles, role_cycles
+from .diagnostics import ConfigError, Diagnostic
 from .discovery import discover_modules
-from .imports import Violation, analyze_modules, collect_dependencies, dependency_violations
-from .policy import (
-    Diagnostic,
-    classify_modules,
-    load_policy,
-    policy_cycle_diagnostics,
-    public_surface_diagnostics,
-    resolve_packages,
-)
-from .standalone import check_scripts
+from .imports import scan_imports
+from .ownership import resolve_ownership
+from .policy import load_policy
+from .standalone import check_import_limits
+
+__all__ = ["ConfigError", "Diagnostic", "check_architecture", "main"]
 
 
-def check_architecture(
-    root: Path,
-    policy_path: Path,
-    baseline_path: Path,
-) -> tuple[list[Diagnostic], list[Violation]]:
+def check_architecture(root: Path, policy_path: Path, baseline_path: Path) -> list[Diagnostic]:
+    """Return every finding for the repository at ``root``, sorted, with repository-relative paths.
+
+    Raises:
+        ConfigError: The policy or baseline is malformed, or the sources cannot be listed.
+        OSError: A required file cannot be read.
+    """
+    root = root.resolve()
     policy = load_policy(root, policy_path)
-    modules = discover_modules(policy, root)
-    packages, diagnostics = resolve_packages(modules, policy, policy_path)
-    classified, classification_diagnostics = classify_modules(modules, packages)
-    diagnostics.extend(classification_diagnostics)
-    diagnostics.extend(public_surface_diagnostics(modules, classified, packages, policy_path))
-    diagnostics.extend(policy_cycle_diagnostics(policy, policy_path))
-    if diagnostics:
-        return sorted(diagnostics), []
-    facts, parse_diagnostics = analyze_modules(modules)
-    diagnostics.extend(parse_diagnostics)
-    diagnostics.extend(check_scripts(modules, facts, policy))
-    dependencies, import_diagnostics = collect_dependencies(
-        modules,
-        facts,
-        packages,
-    )
-    diagnostics.extend(import_diagnostics)
-    if policy.check_package_cycles:
-        diagnostics.extend(check_cycles(dependencies, classified))
-    current = dependency_violations(dependencies, classified, packages, policy)
-    baseline = load_baseline(baseline_path)
-    diagnostics.extend(
-        compare_baseline(
-            current,
-            baseline.violations,
-            classified,
-            policy,
-            baseline_path,
-        )
-    )
-    root_module_inbound_imports, root_module_diagnostics = root_module_inbound_importer_counts(
-        root,
-        modules,
-        dependencies,
-        policy,
-        policy_path,
-    )
-    diagnostics.extend(root_module_diagnostics)
-    diagnostics.extend(
-        compare_root_module_inbound_import_baseline(
-            root_module_inbound_imports,
-            policy,
-            baseline.root_module_inbound_imports,
-            baseline_path,
-        )
-    )
-    normalized = {
-        Diagnostic(
-            Path(diagnostic.path).relative_to(root).as_posix(),
-            diagnostic.line,
-            diagnostic.code,
-            diagnostic.message,
-        )
-        if Path(diagnostic.path).is_relative_to(root)
+    modules = discover_modules(policy)
+    ownership, diagnostics = resolve_ownership(policy, modules)
+    diagnostics.extend(role_cycles(policy))
+    # Import checks assume every module has an owner, so policy findings are reported alone.
+    if not diagnostics:
+        baseline = load_baseline(baseline_path)
+        imports, diagnostics = scan_imports(modules)
+        diagnostics.extend(check_import_limits(policy, modules, imports))
+        dependencies, unresolved = collect_dependencies(modules, imports, ownership)
+        diagnostics.extend(unresolved)
+        if policy.check_package_cycles:
+            diagnostics.extend(package_cycles(policy, dependencies))
+        diagnostics.extend(unrecorded_violations(find_violations(dependencies, policy), baseline, policy))
+        diagnostics.extend(check_inbound_budgets(policy, modules, dependencies, baseline))
+    return sorted({_relative_to(root, diagnostic) for diagnostic in diagnostics})
+
+
+def _relative_to(root: Path, diagnostic: Diagnostic) -> Diagnostic:
+    path = Path(diagnostic.path)
+    return (
+        replace(diagnostic, path=path.relative_to(root).as_posix())
+        if path.is_relative_to(root)
         else diagnostic
-        for diagnostic in diagnostics
-    }
-    return sorted(normalized), current
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="architecture-boundaries", description=__doc__)
-    parser.add_argument("--policy", default="architecture.toml")
-    parser.add_argument("--baseline", default="architecture-baseline.toml")
-    parser.add_argument("--root", type=Path, default=Path.cwd())
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="repository to check")
+    parser.add_argument("--policy", default="architecture.toml", help="policy path, relative to --root")
+    parser.add_argument(
+        "--baseline", default="architecture-baseline.toml", help="baseline path, relative to --root"
+    )
     args = parser.parse_args(argv)
     root = args.root.resolve()
     try:
-        diagnostics, _current = check_architecture(
-            root,
-            root / args.policy,
-            root / args.baseline,
-        )
-    except (KeyError, OSError, TypeError, ValueError, subprocess.CalledProcessError) as exc:
+        diagnostics = check_architecture(root, root / args.policy, root / args.baseline)
+    except (ConfigError, OSError) as exc:
         print(f"architecture configuration error: {exc}")
         return 2
     for diagnostic in diagnostics:

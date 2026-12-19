@@ -1,41 +1,62 @@
-"""Optional package dependency cycles, independent of role policy cycles."""
+"""Cycles in the declared role graph and in actual package dependencies."""
 
 from __future__ import annotations
 
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
-from .policy import Diagnostic, Package
+from .diagnostics import Diagnostic
 
 if TYPE_CHECKING:
-    from .imports import Dependency
+    from collections.abc import Collection, Mapping
+
+    from .boundaries import Dependency
+    from .policy import Policy
 
 
-def check_cycles(dependencies: list[Dependency], classified: dict[str, Package]) -> list[Diagnostic]:
-    graph: dict[str, set[str]] = defaultdict(set)
+def role_cycles(policy: Policy) -> list[Diagnostic]:
+    """Reject cycles between distinct roles; a role may still allow itself."""
+    graph = {name: role.allowed - {name} for name, role in policy.roles.items()}
+    return [
+        Diagnostic(
+            policy.path.as_posix(),
+            0,
+            "architecture-cycle",
+            f"allowed dependency graph contains {' -> '.join(cycle)}",
+        )
+        for cycle in _cycles(graph)
+    ]
+
+
+def package_cycles(policy: Policy, dependencies: list[Dependency]) -> list[Diagnostic]:
+    graph: defaultdict[str, set[str]] = defaultdict(set)
     for dependency in dependencies:
-        source = classified[dependency.importer].root
-        if source != dependency.target_package:
-            graph[source].add(dependency.target_package)
-    visiting: list[str] = []
-    visited: set[str] = set()
-    diagnostics = []
+        if dependency.source != dependency.target:
+            graph[dependency.source.root].add(dependency.target.root)
+    return [
+        Diagnostic(policy.path.as_posix(), 0, "architecture-package-cycle", " -> ".join(cycle))
+        for cycle in _cycles(graph)
+    ]
 
-    def visit(name: str) -> None:
-        if name in visiting:
-            chain = [*visiting[visiting.index(name) :], name]
-            diagnostics.append(
-                Diagnostic("architecture.toml", 0, "architecture-package-cycle", " -> ".join(chain))
-            )
+
+def _cycles(graph: Mapping[str, Collection[str]]) -> list[list[str]]:
+    """Return one closed path per back edge found by a deterministic depth-first walk."""
+    path: list[str] = []
+    done: set[str] = set()
+    cycles: list[list[str]] = []
+
+    def visit(node: str) -> None:
+        if node in path:
+            cycles.append([*path[path.index(node) :], node])
             return
-        if name in visited:
+        if node in done:
             return
-        visiting.append(name)
-        for target in sorted(graph.get(name, ())):
+        path.append(node)
+        for target in sorted(graph.get(node, ())):
             visit(target)
-        visiting.pop()
-        visited.add(name)
+        path.pop()
+        done.add(node)
 
-    for name in sorted(graph):
-        visit(name)
-    return diagnostics
+    for node in sorted(graph):
+        visit(node)
+    return cycles
