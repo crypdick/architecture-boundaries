@@ -405,6 +405,125 @@ reason = "Migrate caller with domain facade."
         self.write("src/acme/shared.py", "import acme.domain.internal\n")
         self.assert_rejected("architecture-visibility")
 
+    def enable_api_budget(self, limit: int) -> None:
+        self.policy = self.policy.replace("version = 2", f"version = 2\napi_max_exports = {limit}")
+
+    def test_api_budget_prefers_literal_all_over_bound_names(self) -> None:
+        self.enable_api_budget(2)
+        bound = "from .internal import first, second, third\n"
+        self.write("src/acme/domain/api.py", bound)
+        output = self.assert_rejected("src/acme/domain/api.py: architecture-api-width:")
+        self.assertIn("exports 3 names; limit is 2", output)
+        for declared in ('__all__ = ["first", "second"]\n', '__all__: tuple[str, ...] = ("first",)\n'):
+            with self.subTest(declared=declared):
+                self.write("src/acme/domain/api.py", bound + declared)
+                self.assert_passes()
+        self.write("src/acme/domain/api.py", '__all__ = ["first", "second", "third"]\n')
+        self.assert_rejected("exports 3 names; limit is 2")
+        # An extended or computed __all__ is not a literal, so the bound names are counted instead.
+        for declared in ('__all__ = ["first"]\n__all__ += ["second"]\n', "__all__ = [*NAMES]\n"):
+            with self.subTest(declared=declared):
+                self.write("src/acme/domain/api.py", bound + declared)
+                self.assert_rejected("exports 3 names; limit is 2")
+
+    def test_api_budget_counts_distinct_public_top_level_bindings(self) -> None:
+        self.enable_api_budget(2)
+        uncounted = (
+            "from __future__ import annotations\n"
+            "from .internal import _private\n"
+            "_CACHE = {}\n"
+            "first, second = 1, 2\n"
+            "pending: int\n"
+            "if True:\n    conditional = 1\n"
+            "def one():\n    nested = 1\n"
+            "def one(): ...\n"
+        )
+        self.write("src/acme/domain/api.py", uncounted + "import os.path\n")
+        self.assert_passes()
+        for third in (
+            "import json\n",
+            "import os.path as path\n",
+            "from .internal import name\n",
+            "from .internal import _private as public\n",
+            "async def two(): ...\n",
+            "class Two: ...\n",
+            "TWO = 2\n",
+            "TWO: int = 2\n",
+        ):
+            with self.subTest(third=third):
+                self.write("src/acme/domain/api.py", uncounted + "import os.path\n" + third)
+                self.assert_rejected("exports 3 names; limit is 2")
+
+    def test_api_budget_covers_only_package_api_facades(self) -> None:
+        self.enable_api_budget(1)
+        self.policy = self.policy.replace(
+            'root = "acme.sibling"\nrole = "adapter"\npublic_modules = []',
+            'root = "acme.sibling"\nrole = "adapter"\npublic_modules = ["acme.sibling"]',
+        )
+        wide = "FIRST = 1\nSECOND = 2\n"
+        for filename in ("sibling", "domain/internal"):
+            self.write(f"src/acme/{filename}.py", wide)
+        self.assert_passes()
+        self.write("src/acme/adapter/api.py", wide)
+        output = self.assert_rejected("src/acme/adapter/api.py: architecture-api-width:")
+        self.assertEqual(output.count("architecture-api-width"), 1)
+
+    def test_api_budget_rejects_star_imports_without_literal_all(self) -> None:
+        self.write("src/acme/domain/api.py", "import os\nfrom .internal import *\n")
+        self.assert_passes()
+        self.enable_api_budget(5)
+        output = self.assert_rejected("src/acme/domain/api.py:2: architecture-api-width: star import")
+        self.assertNotIn("exports", output)
+        self.write("src/acme/domain/api.py", 'from .internal import *\n__all__ = ["first"]\n')
+        self.assert_passes()
+
+    def test_api_budget_baseline_ratchets(self) -> None:
+        self.enable_api_budget(1)
+        entry = 'version=2\n[[api_exports]]\nmodule="acme.domain.api"\ncount=3\nreason="Split the facade."\n'
+        self.write("src/acme/domain/api.py", "FIRST = 1\nSECOND = 2\nTHIRD = 3\n")
+        self.assert_rejected("architecture-api-width")
+        self.write("architecture-baseline.toml", entry)
+        self.assert_passes()
+        self.write("src/acme/domain/api.py", "FIRST = 1\nSECOND = 2\nTHIRD = 3\nFOURTH = 4\n")
+        output = self.assert_rejected("exports 4 names; limit is 1")
+        self.assertNotIn("architecture-baseline-stale", output)
+        self.write("src/acme/domain/api.py", "FIRST = 1\nSECOND = 2\n")
+        output = self.assert_rejected("architecture-baseline.toml: architecture-baseline-stale:")
+        self.assertIn("shrink the entry", output)
+        self.write("src/acme/domain/api.py", "FIRST = 1\n")
+        output = self.assert_rejected("architecture-baseline.toml: architecture-baseline-stale:")
+        self.assertIn("remove it", output)
+        # A star import hides the count, so it cannot prove the entry stale.
+        self.write("src/acme/domain/api.py", "from .internal import *\n")
+        self.assertNotIn("architecture-baseline-stale", self.assert_rejected("architecture-api-width"))
+        self.write("architecture-baseline.toml", entry.replace("acme.domain.api", "acme.domain.absent"))
+        self.write("src/acme/domain/api.py", "")
+        self.assertIn("remove it", self.assert_rejected("architecture-baseline-stale"))
+
+    def test_api_budget_configuration_fails_closed(self) -> None:
+        entry = '[[api_exports]]\nmodule="acme.domain.api"\ncount=3\nreason="Split the facade."\n'
+        self.write("architecture-baseline.toml", "version=2\n" + entry)
+        self.assert_rejected(
+            "architecture-baseline.toml: architecture-policy: api_exports entries require api_max_exports"
+        )
+        self.enable_api_budget(1)
+        for baseline, fragment in (
+            ("version=2\n" + entry * 2, "duplicate api-export entry 'acme.domain.api'"),
+            ("version=2\n" + entry.replace("count=3", "count=0"), "api_exports[0].count"),
+            ("version=2\n" + entry.replace("Split the facade.", ""), "api_exports[0].reason"),
+            ("version=2\n" + entry.replace("acme.domain.api", "src/api.py"), "api_exports[0].module"),
+            ("version=2\n" + entry + "path='src'\n", "api_exports[0] has unknown field(s): path"),
+        ):
+            with self.subTest(fragment=fragment):
+                self.write("architecture-baseline.toml", baseline)
+                self.assert_config_error(fragment)
+        (self.root / "architecture-baseline.toml").unlink()
+        for value in ("0", "true", '"3"'):
+            with self.subTest(value=value):
+                self.policy = self.policy.replace("api_max_exports = 1", f"api_max_exports = {value}")
+                self.assert_config_error("api_max_exports must be a positive integer")
+                self.policy = self.policy.replace(f"api_max_exports = {value}", "api_max_exports = 1")
+
     def test_one_level_families_do_not_expose_internal_descendants(self) -> None:
         self.policy += '\n[[package_families]]\nname="plugins"\nroot_pattern="acme.plugins.*"\nrole="adapter"\npublic_modules=["{root}.api"]\n'
         for filename in ("__init__", "api", "internal", "nested/__init__"):
