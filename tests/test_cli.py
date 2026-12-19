@@ -133,6 +133,58 @@ public_modules = ["acme.adapter.api"]
                 self.write("src/acme/adapter/api.py", source)
                 self.assert_rejected("architecture-visibility")
 
+    def test_attribute_chain_cannot_reach_an_unimported_module(self) -> None:
+        for filename, source in (
+            ("src/acme/adapter/api.py", "import acme.domain.api\nacme.domain.internal.SECRET\n"),
+            ("src/acme/adapter/api.py", "from acme import domain\ndomain.internal.SECRET\n"),
+            ("src/acme/adapter/api.py", "from .. import domain\ndomain.internal.SECRET\n"),
+            ("src/acme/entry.py", "from . import domain\ndomain.internal.SECRET\n"),
+        ):
+            with self.subTest(source=source):
+                self.write(filename, source)
+                output = self.assert_rejected("architecture-visibility")
+                self.assertIn(f"{filename}:2: architecture-visibility", output)
+                self.assertIn(
+                    "'acme.domain.internal' from package 'acme.domain' via attribute-access", output
+                )
+                self.write(filename, "")
+
+    def test_attribute_chain_counts_only_import_bound_names_and_unimported_modules(self) -> None:
+        for source in (
+            "import acme.domain.api\nacme.domain.api.Contract\n",
+            "import acme.adapter.internal\nacme.domain.api.Contract\n",
+            "domain = object()\ndomain.internal.SECRET\n",
+        ):
+            with self.subTest(source=source):
+                self.write("src/acme/adapter/api.py", source)
+                self.assert_passes()
+
+    def test_attribute_access_is_baselined_apart_from_the_import_it_repeats(self) -> None:
+        baseline = """version = 2
+[[violations]]
+importer = "acme.adapter.api"
+importer_role = "adapter"
+target_role = "domain"
+rule = "visibility"
+kind = "runtime-import"
+count = 1
+imports = ["acme.domain.internal"]
+reason = "Migrate caller with domain facade."
+"""
+        self.write("architecture-baseline.toml", baseline)
+        # Uses of an imported module add nothing to the one recorded import.
+        imported = "import acme.domain.internal\nacme.domain.internal.A\nacme.domain.internal.B\n"
+        self.write("src/acme/adapter/api.py", imported)
+        self.assert_passes()
+        # Without the import, each access line is one occurrence of its own kind.
+        reached = "import acme.domain.api\nacme.domain.internal.A, acme.domain.internal.B\n"
+        self.write("src/acme/adapter/api.py", reached)
+        self.assert_rejected("architecture-visibility", "architecture-baseline-stale")
+        self.write("architecture-baseline.toml", baseline.replace("runtime-import", "attribute-access"))
+        self.assert_passes()
+        self.write("src/acme/adapter/api.py", reached + "acme.domain.internal.C\n")
+        self.assert_rejected("architecture-visibility")
+
     def test_mixed_from_import_retains_parent_dependency(self) -> None:
         self.write("src/acme/adapter/api.py", "from acme.domain import api, SECRET\n")
         self.assert_rejected("architecture-visibility", "'acme.domain'")

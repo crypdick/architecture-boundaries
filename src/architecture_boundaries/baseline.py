@@ -85,7 +85,9 @@ def _violation(entry: object, where: str) -> tuple[ViolationKey, Counter[str]]:
         schema.module_name(item["importer_role"], f"{where}.importer_role"),
         schema.module_name(item["target_role"], f"{where}.target_role"),
         schema.choice(item["rule"], f"{where}.rule", ("visibility", "direction")),
-        schema.choice(item["kind"], f"{where}.kind", ("runtime-import", "type-checking-import")),
+        schema.choice(
+            item["kind"], f"{where}.kind", ("runtime-import", "type-checking-import", "attribute-access")
+        ),
     )
     return key, Counter(schema.module_name(name, f"{where}.imports") for name in imports)
 

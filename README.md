@@ -14,14 +14,14 @@ Add the hook to `prek.toml`, pinned to a release tag:
 ```toml
 [[repos]]
 repo = "https://github.com/crypdick/architecture-boundaries"
-rev = "v2.0.0"
+rev = "v2.1.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
 
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+https://github.com/crypdick/architecture-boundaries@v2.0.0" architecture-boundaries
+uvx --from "git+https://github.com/crypdick/architecture-boundaries@v2.1.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
@@ -46,6 +46,8 @@ These are rules, not options.
 - **Same-role peers are strangers.** Cross-package imports between packages of
   one role need that role listed in its own `allowed_dependencies`.
 - **`TYPE_CHECKING` imports count.** Both gates apply; the kind only labels the finding.
+- **Attribute access is an import.** `import app.core.api` then `app.core.internal.x`
+  depends on `app.core.internal`: both gates apply, as kind `attribute-access`.
 - **Roles form a DAG.** Cycles between distinct roles fail.
 - **Composition roots are exact modules.** Only they bypass the two gates.
 - **Debt shrinks.** Baseline entries are exact, carry a reason, and fail when stale.
@@ -114,7 +116,7 @@ importer = "app.adapter.api"
 importer_role = "adapter"
 target_role = "core"
 rule = "visibility" # or "direction"
-kind = "runtime-import" # or "type-checking-import"
+kind = "runtime-import" # or "type-checking-import", "attribute-access"
 count = 1
 imports = ["app.core.implementation"]
 reason = "Move this caller to the core facade with its package migration."
@@ -144,11 +146,19 @@ relative, and re-exported imports, `TYPE_CHECKING` blocks, and string-literal
 `__import__(...)` and `importlib.import_module(...)` calls, including aliases.
 Import bindings are collected across the whole file regardless of scope.
 
-It doesn't see computed dynamic targets, reassigned callables, reflection,
-subprocesses, or data-file access. It checks module surfaces, not which exported
-symbols an importer uses; `api_max_exports` only counts them. The count trusts a
-literal `__all__` and does not see names added by `__all__.extend(...)`, `globals()`,
-or a module `__getattr__`. Code outside the configured source roots is not checked.
+An attribute chain rooted at an import-bound name counts as a dependency on the
+longest scanned module it spells, unless an import in the same file already
+targets that module. Each such module counts once per access line. Because scope
+is ignored, a local variable that rebinds an imported name is still treated as
+the import.
+
+It doesn't see `sys.modules[...]` lookups, `getattr` with a computed name, modules
+reached through an alias assigned from an import, computed dynamic targets,
+reassigned callables, reflection, subprocesses, or data-file access. It checks
+module surfaces, not which exported symbols an importer uses; `api_max_exports`
+only counts them. The count trusts a literal `__all__` and does not see names added
+by `__all__.extend(...)`, `globals()`, or a module `__getattr__`. Code outside the
+configured source roots is not checked.
 
 ## Develop
 
