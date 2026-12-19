@@ -18,6 +18,7 @@ _OPTIONAL = {
     "composition_roots",
     "default_violation_guidance",
     "root_module_max_inbound_importers",
+    "api_max_exports",
     "file_overrides",
     "check_package_cycles",
     "standalone_modules",
@@ -73,6 +74,7 @@ class Policy:
     default_violation_guidance: str
     inbound_importer_limit: int | None
     unbounded_inbound_paths: frozenset[str]
+    api_export_limit: int | None
     check_package_cycles: bool
     standalone_modules: frozenset[str]
     dynamic_loading: frozenset[str]
@@ -89,6 +91,9 @@ def load_policy(root: Path, path: Path) -> Policy:
     unbounded = _unbounded_inbound_paths(raw.get("file_overrides", {}))
     if unbounded and limit is None:
         raise ConfigError("file_overrides require root_module_max_inbound_importers")
+    api_limit = raw.get("api_max_exports")
+    if api_limit is not None:
+        schema.positive_int(api_limit, "api_max_exports")
     return Policy(
         root=root,
         path=path,
@@ -110,6 +115,7 @@ def load_policy(root: Path, path: Path) -> Policy:
         ),
         inbound_importer_limit=limit,
         unbounded_inbound_paths=unbounded,
+        api_export_limit=api_limit,
         check_package_cycles=schema.boolean(raw.get("check_package_cycles", False), "check_package_cycles"),
         standalone_modules=frozenset(
             schema.module_names(raw.get("standalone_modules", []), "standalone_modules")
