@@ -1,1 +1,1 @@
-"""Configurable architecture checks; public entry point is architecture.api."""
+"""Architecture boundary checks; the public surface is architecture_boundaries.api."""

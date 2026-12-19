@@ -1,0 +1,119 @@
+# Same strict rule set strictify installs in target repositories.
+
+line-length = 110
+target-version = "py311"
+
+[lint]
+preview = true
+explicit-preview-rules = true
+select = [
+    "A",
+    "ANN001",
+    "ANN002",
+    "ANN003",
+    "ANN201",
+    "ANN202",
+    "ANN204",
+    "ANN205",
+    "ANN206",
+    "ANN401",
+    "ARG",
+    "ASYNC",
+    "B",
+    "BLE",
+    "C4",
+    "COM818",
+    "C90",
+    "D402",
+    "D414",
+    "D418",
+    "D419",
+    "DOC102",
+    "DOC202",
+    "DOC403",
+    "DTZ",
+    "E",
+    "ERA",
+    "EXE",
+    "F",
+    "FA",
+    "FBT",
+    "FURB101",
+    "FURB103",
+    "FURB122",
+    "FURB129",
+    "FURB132",
+    "FURB157",
+    "FURB161",
+    "FURB162",
+    "FURB168",
+    "FURB169",
+    "FURB171",
+    "FURB177",
+    "FURB181",
+    "FURB188",
+    "G",
+    "I",
+    "INP",
+    "ISC004",
+    "LOG",
+    "N",
+    "PERF",
+    "PGH",
+    "PIE",
+    "PLC",
+    "PLE",
+    "PLR0124",
+    "PLR0133",
+    "PLR0206",
+    "PLR0911",
+    "PLR0912",
+    "PLR0913",
+    "PLR0915",
+    "PLR1702",
+    "PLR1704",
+    "PLR1711",
+    "PLR1714",
+    "PLR1716",
+    "PLR1722",
+    "PLR1733",
+    "PLR1736",
+    "PLR5501",
+    "PLW",
+    "PT",
+    "PTH",
+    "RET",
+    "RSE",
+    "RUF",
+    "S",
+    "SIM",
+    "SLF",
+    "SLOT",
+    "T10",
+    "T20",
+    "TC",
+    "TID",
+    "TRY004",
+    "TRY201",
+    "TRY203",
+    "TRY300",
+    "TRY400",
+    "TRY401",
+    "UP",
+    "W",
+    "YTT",
+]
+ignore = [
+    "E501",   # line-length deferred to the formatter, per the shipped config
+    "TRY003", # avoid exception-class ceremony for simple domain errors
+]
+
+[lint.mccabe]
+max-complexity = 15
+
+[lint.per-file-ignores]
+"src/architecture_boundaries/api.py" = ["T201"] # the CLI reports findings on stdout
+"tests/**/*.py" = ["PT"]
+
+[format]
+quote-style = "double"

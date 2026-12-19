@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
+import tomllib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-
-import tomllib
 
 from .schema import validate_policy
 
@@ -334,6 +333,35 @@ def classify_modules(
             )
         )
     return classified, diagnostics
+
+
+def public_surface_diagnostics(
+    modules: dict[str, SourceModule],
+    classified: dict[str, Package],
+    packages: tuple[Package, ...],
+    policy_path: Path,
+) -> list[Diagnostic]:
+    """Require the one conventional facade for every public multi-module package."""
+    owned: dict[str, int] = {}
+    for name in modules:
+        package = classified.get(name)
+        if package is not None:
+            owned[package.root] = owned.get(package.root, 0) + 1
+    return [
+        Diagnostic(
+            policy_path.as_posix(),
+            0,
+            "architecture-policy",
+            (
+                f"multi-module package {package.root!r} must expose exactly {package.root}.api; "
+                f"declared public modules: {', '.join(sorted(package.public_modules))}"
+            ),
+        )
+        for package in packages
+        if owned.get(package.root, 0) > 1
+        and package.public_modules
+        and package.public_modules != {f"{package.root}.api"}
+    ]
 
 
 def policy_cycle_diagnostics(policy: Policy, policy_path: Path) -> list[Diagnostic]:

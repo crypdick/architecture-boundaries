@@ -1,10 +1,9 @@
-"""Public API and CLI for the reusable Python architecture checker."""
+"""Public API and CLI for the architecture boundary checker."""
 
 from __future__ import annotations
 
 import argparse
 import subprocess
-import sys
 from pathlib import Path
 
 from .baseline import compare_baseline, load_baseline
@@ -17,6 +16,7 @@ from .policy import (
     classify_modules,
     load_policy,
     policy_cycle_diagnostics,
+    public_surface_diagnostics,
     resolve_packages,
 )
 from .standalone import check_scripts
@@ -32,6 +32,7 @@ def check_architecture(
     packages, diagnostics = resolve_packages(modules, policy, policy_path)
     classified, classification_diagnostics = classify_modules(modules, packages)
     diagnostics.extend(classification_diagnostics)
+    diagnostics.extend(public_surface_diagnostics(modules, classified, packages, policy_path))
     diagnostics.extend(policy_cycle_diagnostics(policy, policy_path))
     if diagnostics:
         return sorted(diagnostics), []
@@ -88,7 +89,7 @@ def check_architecture(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="architecture-boundaries", description=__doc__)
     parser.add_argument("--policy", default="architecture.toml")
     parser.add_argument("--baseline", default="architecture-baseline.toml")
     parser.add_argument("--root", type=Path, default=Path.cwd())
@@ -109,7 +110,3 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\nFound {len(diagnostics)} architecture policy problem(s).")
         return 1
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))

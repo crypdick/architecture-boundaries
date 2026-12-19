@@ -203,6 +203,25 @@ public_modules = ["acme.adapter.api"]
         )
         self.assert_rejected("owned by another package")
 
+    def test_public_multi_module_package_must_expose_only_api(self) -> None:
+        self.policy = self.policy.replace(
+            'public_modules = ["acme.domain.api"]',
+            'public_modules = ["acme.domain.api", "acme.domain.internal"]',
+        )
+        self.assert_rejected("must expose exactly acme.domain.api")
+        self.policy = self.policy.replace(
+            'public_modules = ["acme.domain.api", "acme.domain.internal"]', 'public_modules = ["acme.domain"]'
+        )
+        self.assert_rejected("must expose exactly acme.domain.api")
+
+    def test_same_role_packages_need_explicit_direction(self) -> None:
+        self.write("src/acme/entry.py", "import acme.adapter.api\n")
+        self.assert_rejected("architecture-direction")
+        self.policy = self.policy.replace(
+            'allowed_dependencies = ["domain"]', 'allowed_dependencies = ["adapter", "domain"]'
+        )
+        self.assert_passes()
+
     def test_unknown_imports_and_parse_errors_fail(self) -> None:
         self.write("src/acme/domain/api.py", "import acme.domain.absent\n")
         self.assert_rejected("architecture-import")
@@ -333,14 +352,8 @@ reason = "Migrate caller with domain facade."
 
     def test_root_budget_counts_modules_not_statements_and_ratchets(self) -> None:
         self.policy = self.policy.replace("version = 2", "version = 2\nroot_module_max_inbound_importers = 1")
-        self.policy = self.policy.replace(
-            "public_modules = []\ninclude_descendants = false", 'public_modules = ["acme.shared"]'
-        )
+        self.policy += '\n[[packages]]\nname="shared"\nroot="acme.shared"\nrole="domain"\npublic_modules=["acme.shared"]\n'
         self.write("src/acme/shared.py", "")
-        # shared is owned by acme, not registered as a separate package.
-        self.policy = self.policy.replace(
-            'allowed_dependencies = ["domain"]', 'allowed_dependencies = ["domain", "adapter"]'
-        )
         self.write("src/acme/entry.py", "import acme.shared\nimport acme.shared\n")
         self.assert_passes()
         self.write("src/acme/sibling.py", "import acme.shared\n")
@@ -368,6 +381,15 @@ reason = "Migrate caller with domain facade."
         self.assert_rejected("architecture-visibility")
         self.policy = self.policy.replace('root_pattern="acme.plugins.*"', 'root_pattern="acme.plugins.**"')
         self.assert_rejected("architecture configuration")
+
+    def test_documented_starter_passes_and_rejects_a_private_import(self) -> None:
+        for filename in ("app/__init__", "app/cli", "app/core/__init__", "app/core/api", "app/core/internal"):
+            self.write(f"src/{filename}.py", "")
+        self.write("tests/__init__.py", "")
+        self.policy = (REPO / "examples/architecture.toml").read_text(encoding="utf-8")
+        self.assert_passes()
+        self.write("tests/test_contract.py", "import app.core.internal\n")
+        self.assert_rejected("architecture-visibility")
 
 
 if __name__ == "__main__":

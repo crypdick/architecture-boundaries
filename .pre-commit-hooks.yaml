@@ -1,0 +1,7 @@
+- id: architecture-boundaries
+  name: Architecture boundaries
+  description: Check first-party imports against architecture.toml.
+  entry: architecture-boundaries
+  language: python
+  pass_filenames: false
+  always_run: true

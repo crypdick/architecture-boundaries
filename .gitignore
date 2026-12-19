@@ -2,3 +2,8 @@
 .new-feature/
 *.local.toml
 __pycache__/
+.venv/
+dist/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
