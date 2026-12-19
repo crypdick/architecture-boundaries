@@ -13,7 +13,7 @@ Add the hook to `prek.toml`, pinned to a release tag:
 
 ```toml
 [[repos]]
-repo = "ssh://git@github.com/crypdick/architecture-boundaries"
+repo = "https://github.com/crypdick/architecture-boundaries"
 rev = "v2.0.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
@@ -21,7 +21,7 @@ hooks = [{id = "architecture-boundaries"}]
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+ssh://git@github.com/crypdick/architecture-boundaries@v2.0.0" architecture-boundaries
+uvx --from "git+https://github.com/crypdick/architecture-boundaries@v2.0.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
