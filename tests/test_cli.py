@@ -626,6 +626,14 @@ reason = "Migrate caller with domain facade."
             "import acme\nimpl = [acme.domain]\n",
             'import importlib\nimpl = (importlib.import_module("acme.domain.internal"),)\n',
             'impl = [__import__("acme.domain.internal")]\n',
+            # A class body keeps what it imports, and a namespace holds every module its scope imported.
+            "class impl:\n    from . import internal\n",
+            "class impl:\n    import acme.domain.internal as held\n",
+            "class impl:\n    if True:\n        import acme.domain.internal\n",
+            held + "impl = globals()['_internal']\n",
+            held + "impl = vars()\n",
+            held + "import builtins\nimpl = builtins.globals()\n",
+            "def impl():\n    from . import internal\n    return locals()\n",
         ):
             with self.subTest(source=source):
                 self.write("src/acme/domain/api.py", source + "__all__ = ['impl']\n")
@@ -638,8 +646,10 @@ reason = "Migrate caller with domain facade."
             "import importlib\nimport acme.domain.internal\nfrom . import internal\n"
             "first = internal.first\nsecond = acme.domain.internal.second\n"
             'third = importlib.import_module("acme.domain.internal").third\n'
-            "def fourth():\n    return internal.fourth()\n"
-            "__all__ = ['first', 'second', 'third', 'fourth']\n",
+            "def fourth():\n    from . import internal as lazy\n    return lazy.fourth()\n"
+            "class fifth:\n    from .internal import sixth\n    def method(self):\n"
+            "        import acme.domain.internal\n        return vars(self)\n"
+            "__all__ = ['first', 'second', 'third', 'fourth', 'fifth']\n",
         )
         self.write("src/acme/adapter/internal.py", "from . import api\nheld = (api,)\n")
         self.assert_passes()
@@ -724,6 +734,12 @@ reason = "Migrate caller with domain facade."
             ),
             # The owning package gets no pass: reflection is never how a name should be read.
             ("src/acme/domain/internal.py", "from . import api\napi.__dict__\n"),
+            ("src/acme/domain/internal.py", "import json\nfrom .api import __dict__ as names\n"),
+            ("src/acme/domain/internal.py", "import json\nfrom acme.domain.api import __globals__\n"),
+            # These lead back to the module or to a loader for it.
+            ("src/acme/domain/internal.py", "from . import api\napi.__loader__\n"),
+            ("src/acme/domain/internal.py", "from . import api\napi.__spec__.loader\n"),
+            ("src/acme/domain/internal.py", "from . import api\napi.__builtins__\n"),
         ):
             with self.subTest(source=source):
                 self.write(filename, source)
@@ -879,17 +895,25 @@ reason = "Migrate caller with domain facade."
             'from sys import path\npath.insert(0, "src/acme")\n',
             'from sys import path as held\nheld += ["src/acme"]\n',
             "import sys as system\nheld = system.path\n",
+            # Every module that imports sys exposes it as an attribute.
+            'import os\nos.sys.path.insert(0, "src/acme")\n',
+            "import importlib\nheld = importlib.sys.path\n",
+            'from os import sys\nsys.path.append("src/acme")\n',
+            "import sys\nsys.meta_path.append(finder)\n",
+            "import sys\nsys.path_hooks.clear()\n",
+            "from sys import meta_path\nmeta_path.clear()\n",
         ):
             with self.subTest(source=source):
                 self.write("src/acme/adapter/internal.py", source)
                 output = self.assert_rejected("src/acme/adapter/internal.py:2: architecture-dynamic:")
-                self.assertIn("second import name", output)
+                self.assertIn(" can give first-party code a second import name", output)
                 self.policy = original + register
                 self.assert_passes()
                 self.policy = original
         self.write(
             "src/acme/adapter/internal.py",
-            'import sys\nfrom os import path\nsys.path_hooks\nsys.argv\npath.join("src", "acme")\n',
+            'import sys\nfrom os import path\nsys.path_importer_cache\nsys.argv\npath.join("src", "acme")\n'
+            "holder.sys.path\n",
         )
         self.assert_passes()
         self.policy = original + register

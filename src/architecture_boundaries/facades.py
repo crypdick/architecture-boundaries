@@ -101,7 +101,7 @@ def check_contracts(
     for public in exports.keys() & imports.keys():
         for line, held in imports[public].module_values:
             message = (
-                f"public module {public!r} uses the module {held!r} as a value "
+                f"public module {public!r} uses {held} as a value "
                 "-- a public module may only read attributes of a module, never pass, store, or return it"
             )
             diagnostics.append(
