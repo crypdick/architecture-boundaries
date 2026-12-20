@@ -7,6 +7,7 @@ no room for a bug fix; a fixed step leaves some and still follows the package do
 
 from __future__ import annotations
 
+import ast
 from collections import Counter
 from typing import TYPE_CHECKING
 
@@ -72,6 +73,19 @@ def check_package_sizes(
 
 
 def _code_lines(path: Path) -> int:
-    """Count lines that are neither blank nor only a comment. Docstrings count."""
+    """Count lines that are neither blank nor only a comment, once for each statement on them.
+
+    Docstrings count. Statements joined on one line count separately, or a
+    package could shrink by joining them.
+    """
     text = path.read_text(encoding="utf-8", errors="replace")
-    return sum(1 for line in text.splitlines() if (stripped := line.strip()) and not stripped.startswith("#"))
+    lines = sum(
+        1 for line in text.splitlines() if (stripped := line.strip()) and not stripped.startswith("#")
+    )
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        # The import scan reports the file; its size is not the finding.
+        return lines
+    starts = Counter(node.lineno for node in ast.walk(tree) if isinstance(node, ast.stmt))
+    return lines + sum(count - 1 for count in starts.values())
