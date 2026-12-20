@@ -44,19 +44,22 @@ def check_import_limits(
                 )
                 diagnostics.append(Diagnostic(path, statement.line, "architecture-script", message))
 
+        # A target the gates cannot read needs registration everywhere; the stdlib
+        # constraints also cover what a readable target loads.
+        strict = standalone or policy.stdlib_only
+        unregistered = [call for call in found.loader_calls if strict or not call.known]
         if name in policy.dynamic_loading:
-            if not found.loader_calls:
-                message = "module no longer loads scripts -- remove its dynamic_loading exception"
+            if not unregistered:
+                message = "module makes no loader call that needs it -- remove its dynamic_loading exception"
                 diagnostics.append(Diagnostic(path, 0, "architecture-stale", message))
-        elif standalone or policy.stdlib_only:
-            diagnostics.extend(
-                Diagnostic(
-                    path,
-                    call.line,
-                    "architecture-dynamic",
-                    f"{call.loader} loads code -- use static stdlib imports; "
-                    "only registered test harnesses may load scripts",
-                )
-                for call in found.loader_calls
+            continue
+        for call in unregistered:
+            message = (
+                f"{call.loader} loads code -- use static stdlib imports; "
+                "only registered test harnesses may load scripts"
+                if strict
+                else f"{call.loader} is called with a target the checker cannot read -- use a static import "
+                "or one absolute string literal; only modules registered in dynamic_loading may compute targets"
             )
+            diagnostics.append(Diagnostic(path, call.line, "architecture-dynamic", message))
     return diagnostics

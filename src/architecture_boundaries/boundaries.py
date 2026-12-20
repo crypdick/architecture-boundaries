@@ -1,4 +1,4 @@
-"""The two gates every cross-package import must pass: visibility and direction."""
+"""The gates on first-party imports: visibility and direction across packages, composition everywhere."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from .ownership import Ownership
     from .policy import Package, Policy
 
-Rule = Literal["visibility", "direction"]
+Rule = Literal["visibility", "direction", "composition"]
 
 
 @dataclass(frozen=True)
@@ -70,15 +70,51 @@ def collect_dependencies(
 
 
 def find_violations(dependencies: list[Dependency], policy: Policy) -> list[Violation]:
-    violations: list[Violation] = []
-    for dependency in dependencies:
-        if dependency.importer in policy.composition_roots or dependency.source == dependency.target:
-            continue
+    return [
+        Violation(dependency, rule)
+        for dependency in dependencies
+        if dependency.importer not in policy.composition_roots
+        for rule in _broken_rules(dependency, policy)
+    ]
+
+
+def stale_composition_roots(
+    policy: Policy,
+    imports: dict[str, ModuleImports],
+    dependencies: list[Dependency],
+    contract_exempt: set[str],
+) -> list[Diagnostic]:
+    """Report composition roots that would pass every rule as ordinary modules.
+
+    ``contract_exempt`` names the roots taking a name some ``__all__`` does not list.
+    """
+    exempt = contract_exempt | {
+        dependency.importer for dependency in dependencies if _broken_rules(dependency, policy)
+    }
+    return [
+        Diagnostic(
+            policy.path.as_posix(),
+            0,
+            "architecture-policy",
+            f"composition root {root!r} uses no exemption; remove it from composition_roots",
+        )
+        # A root that failed to parse has no imports to judge.
+        for root in sorted((policy.composition_roots & imports.keys()) - exempt)
+    ]
+
+
+def _broken_rules(dependency: Dependency, policy: Policy) -> list[Rule]:
+    """Return the rules this import breaks unless its importer is a composition root."""
+    rules: list[Rule] = []
+    if dependency.source != dependency.target:
         if dependency.imported not in dependency.target.public_modules:
-            violations.append(Violation(dependency, "visibility"))
+            rules.append("visibility")
         if dependency.target.role not in policy.roles[dependency.source.role].allowed:
-            violations.append(Violation(dependency, "direction"))
-    return violations
+            rules.append("direction")
+    # Exempt imports must not leak back out, so this holds inside a package too.
+    if dependency.imported in policy.composition_roots:
+        rules.append("composition")
+    return rules
 
 
 def describe(violation: Violation, policy: Policy) -> Diagnostic:
@@ -91,6 +127,12 @@ def describe(violation: Violation, policy: Policy) -> Diagnostic:
             f"from package {target.root!r} via {dependency.kind}; declared public modules: {public}. "
             f"To fix: import the package's declared facade. For a multi-module package, expose names "
             f"through {target.root}.api instead of making an implementation module public."
+        )
+    elif violation.rule == "composition":
+        message = (
+            f"{dependency.importer!r} imports composition root {dependency.imported!r} via "
+            f"{dependency.kind}; only another composition root may import one. To fix: move what "
+            "is shared out of the root and behind a package's public module."
         )
     else:
         allowed = ", ".join(sorted(policy.roles[source.role].allowed)) or "(none)"

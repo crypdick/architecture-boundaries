@@ -5,7 +5,7 @@ source_roots = [
   {path = "tests", module = "tests"},
 ]
 stdlib_only = true
-check_package_cycles = true
+api_max_exports = 8
 
 [roles.checker]
 allowed_dependencies = []

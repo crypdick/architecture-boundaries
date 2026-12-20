@@ -14,13 +14,17 @@ if TYPE_CHECKING:
 
 ImportKind = Literal["runtime-import", "type-checking-import", "attribute-access"]
 
-_LITERAL_LOADERS = frozenset({"__import__", "builtins.__import__", "importlib.import_module"})
+_LITERAL_LOADERS = frozenset(
+    {"__import__", "builtins.__import__", "importlib.import_module", "pkgutil.resolve_name"}
+)
 _LOADERS = _LITERAL_LOADERS | {
     "importlib.util.spec_from_file_location",
     "importlib.machinery.SourceFileLoader",
     "importlib.machinery.SourcelessFileLoader",
     "importlib.machinery.ExtensionFileLoader",
 }
+# Either attribute hands back a namespace holding every name its owner never exported.
+_REFLECTION = frozenset({"__dict__", "__globals__"})
 
 
 @dataclass(frozen=True)
@@ -36,6 +40,8 @@ class Statement:
 class LoaderCall:
     line: int
     loader: str
+    known: bool
+    """Whether the call spells its target as an absolute string literal the gates can check."""
 
 
 @dataclass(frozen=True)
@@ -67,7 +73,7 @@ class ModuleImports:
 
 
 def scan_imports(modules: dict[str, SourceModule]) -> tuple[dict[str, ModuleImports], list[Diagnostic]]:
-    importable = frozenset(_with_parents(modules))
+    importable = frozenset(importable_names(modules))
     first_party_roots = frozenset(name.partition(".")[0] for name in modules)
     scanned: dict[str, ModuleImports] = {}
     diagnostics: list[Diagnostic] = []
@@ -79,6 +85,16 @@ def scan_imports(modules: dict[str, SourceModule]) -> tuple[dict[str, ModuleImpo
             continue
         visitor = _ImportVisitor(module, modules, importable, first_party_roots, _bindings(tree, module))
         visitor.visit(tree)
+        diagnostics.extend(
+            Diagnostic(
+                module.path.as_posix(),
+                line,
+                "architecture-reflection",
+                f"{attribute} on an imported first-party name reads past every declared surface "
+                "-- use the names the owning module exports",
+            )
+            for line, attribute in sorted(visitor.reflections)
+        )
         # An import anywhere in the file covers every attribute use of its target, so
         # repeated uses of an imported module never inflate baseline counts.
         imported = {item.target for item in visitor.first_party}
@@ -96,7 +112,7 @@ def scan_imports(modules: dict[str, SourceModule]) -> tuple[dict[str, ModuleImpo
     return scanned, diagnostics
 
 
-def _with_parents(names: dict[str, SourceModule]) -> set[str]:
+def importable_names(names: dict[str, SourceModule]) -> set[str]:
     """Add every dotted parent, so namespace packages without ``__init__.py`` are importable."""
     importable: set[str] = set()
     for name in names:
@@ -105,7 +121,7 @@ def _with_parents(names: dict[str, SourceModule]) -> set[str]:
     return importable
 
 
-def _absolute_base(node: ast.ImportFrom, module: SourceModule) -> str | None:
+def absolute_base(node: ast.ImportFrom, module: SourceModule) -> str | None:
     if node.level == 0:
         return node.module
     package = module.name if module.is_package else module.name.rpartition(".")[0]
@@ -128,7 +144,7 @@ def _bindings(tree: ast.AST, module: SourceModule) -> dict[str, set[str]]:
                 top = alias.name.partition(".")[0]
                 bindings.setdefault(alias.asname or top, set()).add(alias.name if alias.asname else top)
         elif isinstance(node, ast.ImportFrom):
-            base = _absolute_base(node, module)
+            base = absolute_base(node, module)
             if base is None:
                 continue
             for alias in node.names:
@@ -143,6 +159,36 @@ def _dotted_names(node: ast.expr, bindings: dict[str, set[str]], *, bound_only: 
     if isinstance(node, ast.Attribute):
         return {f"{name}.{node.attr}" for name in _dotted_names(node.value, bindings, bound_only=bound_only)}
     return set()
+
+
+def _text(node: ast.expr | None) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _argument(call: ast.Call, position: int, keyword: str) -> ast.expr | None:
+    if len(call.args) > position:
+        return call.args[position]
+    return next((item.value for item in call.keywords if item.arg == keyword), None)
+
+
+def _literal_target(loader: str, call: ast.Call) -> str | None:
+    """Return the absolute target a loader call spells out in string literals, if it does."""
+    unpacked = any(isinstance(item, ast.Starred) for item in call.args) or any(
+        item.arg is None for item in call.keywords
+    )
+    name = _text(_argument(call, 0, "name"))
+    if loader not in _LITERAL_LOADERS or unpacked or not name:
+        return None
+    if loader == "importlib.import_module":
+        if not name.startswith("."):
+            return name
+        package = _text(_argument(call, 1, "package"))
+        try:
+            return importlib.util.resolve_name(name, package) if package else None
+        except ImportError:
+            return None
+    # Any further argument changes what loads: a fromlist imports submodules, a level makes the name relative.
+    return name if len(call.args) + len(call.keywords) == 1 and not name.startswith(".") else None
 
 
 def _is_type_checking(test: ast.expr) -> bool:
@@ -173,10 +219,23 @@ class _ImportVisitor(ast.NodeVisitor):
         """Line and module of each attribute chain that lands in a scanned module."""
         self.symbol_uses: set[tuple[int, str, str]] = set()
         """Line, module, and name of each symbol taken from a scanned module."""
+        self.reflections: set[tuple[int, str]] = set()
+        """Line and attribute of each namespace read through an imported first-party name."""
 
     def _add(self, target: str, line: int) -> None:
         if target.partition(".")[0] in self._first_party_roots:
             self.first_party.append(FirstPartyImport(line, target, self._kind))
+
+    def _longest_module(self, name: str, line: int) -> str | None:
+        """Return the longest scanned module ``name`` spells, recording the symbol taken from it."""
+        parts = name.split(".")
+        prefixes = (".".join(parts[:end]) for end in range(len(parts), 0, -1))
+        module = next((prefix for prefix in prefixes if prefix in self._modules), None)
+        if module is not None:
+            depth = module.count(".") + 1
+            if len(parts) > depth:
+                self.symbol_uses.add((line, module, parts[depth]))
+        return module
 
     def visit_If(self, node: ast.If) -> None:
         if not _is_type_checking(node.test):
@@ -198,7 +257,7 @@ class _ImportVisitor(ast.NodeVisitor):
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         star = any(alias.name == "*" for alias in node.names)
         self.statements.append(Statement(node.lineno, "." * node.level + (node.module or ""), star))
-        base = _absolute_base(node, self._module)
+        base = absolute_base(node, self._module)
         if base is None:
             return
         # A name that is itself a module is a dependency on that module; anything
@@ -219,27 +278,35 @@ class _ImportVisitor(ast.NodeVisitor):
         # Python exposes each imported submodule as an attribute of its parent, so a
         # chain from an imported name can read a module this file never imports.
         for name in _dotted_names(node, self._bindings, bound_only=True):
-            parts = name.split(".")
-            prefixes = (".".join(parts[:end]) for end in range(len(parts), 0, -1))
-            module = next((prefix for prefix in prefixes if prefix in self._modules), None)
+            module = self._longest_module(name, node.lineno)
             if module is not None:
                 self.reached.add((node.lineno, module))
-                depth = module.count(".") + 1
-                if len(parts) > depth:
-                    self.symbol_uses.add((node.lineno, module, parts[depth]))
         # Only the whole chain names the module reached; its inner links name parents.
+        attributes = set()
         root: ast.expr = node
         while isinstance(root, ast.Attribute):
+            attributes.add(root.attr)
             root = root.value
+        if isinstance(root, ast.Name) and any(
+            target.partition(".")[0] in self._first_party_roots for target in self._bindings.get(root.id, ())
+        ):
+            self.reflections.update((node.lineno, attribute) for attribute in attributes & _REFLECTION)
         self.visit(root)
 
     def visit_Call(self, node: ast.Call) -> None:
-        loaders = _dotted_names(node.func, self._bindings) & _LOADERS
-        self.loader_calls.extend(LoaderCall(node.lineno, loader) for loader in sorted(loaders))
-        if loaders & _LITERAL_LOADERS:
-            name = (
-                node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "name"), None)
-            )
-            if isinstance(name, ast.Constant) and isinstance(name.value, str):
-                self._add(name.value, node.lineno)
+        for loader in sorted(_dotted_names(node.func, self._bindings) & _LOADERS):
+            target = _literal_target(loader, node)
+            self.loader_calls.append(LoaderCall(node.lineno, loader, target is not None))
+            if target is None:
+                continue
+            if loader == "pkgutil.resolve_name":
+                # Both "pkg.mod:attr" and "pkg.mod.attr" import the longest module the name spells,
+                # but the part before a colon must itself be a module.
+                module = self._longest_module(target.replace(":", "."), node.lineno)
+                written, colon, _ = target.partition(":")
+                if module is not None and (not colon or len(module) >= len(written)):
+                    target = module
+                else:
+                    target = written
+            self._add(target, node.lineno)
         self.generic_visit(node)
