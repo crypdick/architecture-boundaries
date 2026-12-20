@@ -12,6 +12,7 @@ from .diagnostics import ConfigError, Diagnostic
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from .imports import ModuleImports
     from .policy import Policy
 
 
@@ -84,11 +85,54 @@ def check_unchecked(policy: Policy, modules: dict[str, SourceModule]) -> list[Di
     return diagnostics
 
 
+def check_unchecked_imports(
+    policy: Policy, modules: dict[str, SourceModule], imports: dict[str, ModuleImports]
+) -> list[Diagnostic]:
+    """Reject a scanned module importing code that ``unchecked`` leaves unread.
+
+    Unchecked files are neither parsed nor counted, so an import of one would
+    carry anything past every rule. The name is read from the repository top.
+    """
+    diagnostics: list[Diagnostic] = []
+    for name, found in imports.items():
+        for statement in found.statements:
+            path = statement.target.replace(".", "/")
+            if any(_matches(path, pattern) or f"{path}.py" == pattern for pattern in policy.unchecked):
+                message = (
+                    f"{statement.target!r} is unchecked code -- scanned modules may not import it; "
+                    "move it under a source root"
+                )
+                diagnostics.append(
+                    Diagnostic(
+                        modules[name].path.as_posix(), statement.line, "architecture-unchecked", message
+                    )
+                )
+    return diagnostics
+
+
+def check_aliases(policy: Policy, modules: dict[str, SourceModule]) -> list[Diagnostic]:
+    """Reject a symlink to scanned code, which would give that code a second import name."""
+    scanned = {module.path for module in modules.values()}
+    diagnostics: list[Diagnostic] = []
+    for path in _listed(policy.root):
+        if not path.is_symlink():
+            continue
+        target = path.resolve()
+        if target in scanned or any(module.is_relative_to(target) for module in scanned):
+            message = "symlink to scanned code gives it a second import name -- remove it"
+            diagnostics.append(Diagnostic(path.as_posix(), 0, "architecture-unchecked", message))
+    return diagnostics
+
+
 def _python_files(root: Path) -> list[Path]:
+    return _listed(root, "*.py")
+
+
+def _listed(root: Path, *pathspec: str) -> list[Path]:
     # A hook's inherited GIT_* variables must not redirect the scan to the invoking repository.
     env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-    result = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "*.py"],  # noqa: S607 -- Git is required on PATH
+    result = subprocess.run(  # noqa: S603 -- fixed Git read with no shell
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", *pathspec],  # noqa: S607 -- Git is required on PATH
         cwd=root,
         env=env,
         check=False,
@@ -97,8 +141,9 @@ def _python_files(root: Path) -> list[Path]:
     )
     if result.returncode:
         raise ConfigError(f"cannot list sources in {root}: {result.stderr.strip()}")
-    # A tracked file deleted from the working tree is still listed.
-    return sorted({root / name for name in result.stdout.split("\0") if name and (root / name).exists()})
+    # A tracked file deleted from the working tree is still listed. A dangling symlink is kept.
+    paths = {root / name for name in result.stdout.split("\0") if name}
+    return sorted(path for path in paths if path.exists() or path.is_symlink())
 
 
 def _matches(relative_path: str, pattern: str) -> bool:

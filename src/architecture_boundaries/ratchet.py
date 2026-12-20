@@ -22,6 +22,9 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+    from .discovery import SourceModule
+    from .ownership import Ownership
+
 _DEFAULT_BASES = ("origin/main", "main")
 _HUMAN = "only a human committing with --no-verify may loosen it"
 _GRANT_TABLES = ("file_overrides", "dynamic_loading", "unchecked")
@@ -44,7 +47,14 @@ class _State:
     baseline: dict[str, Any]
 
 
-def check_ratchet(root: Path, policy_path: Path, baseline_path: Path, base: str | None) -> list[Diagnostic]:
+def check_ratchet(  # noqa: PLR0913 -- the files, the base, and the tree the policy now describes
+    root: Path,
+    policy_path: Path,
+    baseline_path: Path,
+    base: str | None,
+    modules: dict[str, SourceModule],
+    ownership: Ownership,
+) -> list[Diagnostic]:
     """Report every way the policy or baseline is looser than a binding commit.
 
     Raises:
@@ -66,12 +76,21 @@ def check_ratchet(root: Path, policy_path: Path, baseline_path: Path, base: str 
     diagnostics: list[Diagnostic] = []
     for commit, label in commits.items():
         then = _State(label, _committed(root, commit, policy_file), _committed(root, commit, baseline_file))
+        if _removed(root, commit, policy_file):
+            # Deleting the policy in one commit and restoring it looser in the next would unbind it.
+            message = f"{policy_path.name} is absent at {label}, but an earlier commit held it; {_HUMAN}"
+            diagnostics.append(Diagnostic(policy_path.as_posix(), 0, "architecture-ratchet", message))
+            continue
         # Adopting the tool, or a new major version of it, is the one event that may re-record debt.
         if then.policy.get("version") != now.policy["version"]:
             continue
         diagnostics.extend(
             Diagnostic(policy_path.as_posix(), 0, "architecture-ratchet", f"{message}; {_HUMAN}")
-            for message in (*_loosened_grants(then, now), *_loosened_budgets(then, now))
+            for message in (
+                *_loosened_grants(then, now),
+                *_loosened_budgets(then, now),
+                *_loosened_structure(then, now, modules, ownership),
+            )
         )
         diagnostics.extend(
             Diagnostic(baseline_path.as_posix(), 0, "architecture-ratchet", f"{message}; {_HUMAN}")
@@ -137,6 +156,13 @@ def _committed(root: Path, commit: str, relative_path: str) -> dict[str, Any]:
         return {}
 
 
+def _removed(root: Path, commit: str, relative_path: str) -> bool:
+    """Return whether a file is missing at a commit that has it somewhere in its history."""
+    if _git(root, "cat-file", "-e", f"{commit}:./{relative_path}") is not None:
+        return False
+    return bool(_git(root, "log", "-1", "--format=%H", commit, "--", relative_path))
+
+
 def _git(root: Path, *arguments: str) -> bytes | None:
     # A hook's inherited GIT_* variables must not redirect the lookup to the invoking repository.
     env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
@@ -175,6 +201,90 @@ def _grants(policy: dict[str, Any]) -> dict[str, set[str]]:
     for name, role in _table(policy.get("roles")).items():
         grants[f"roles.{name}.allowed_dependencies"] = set(_strings(_table(role).get("allowed_dependencies")))
     return grants
+
+
+def _loosened_structure(
+    then: _State, now: _State, modules: dict[str, SourceModule], ownership: Ownership
+) -> Iterator[str]:
+    """Hold what the policy says the code is: its roots, its packages, and their roles.
+
+    The gates only compare packages, so redrawing the packages removes a finding
+    as surely as an exemption does.
+    """
+    scanned = set(_source_roots(now.policy))
+    for canonical, stated in sorted(_source_roots(then.policy).items()):
+        if canonical not in scanned:
+            yield f"source_roots scanned {stated} at {then.label} and no longer does"
+    if then.policy.get("stdlib_only") is True and now.policy.get("stdlib_only") is not True:
+        yield f"stdlib_only was on at {then.label} and is now off"
+    standalone = set(_strings(now.policy.get("standalone_modules")))
+    for name in sorted(set(_strings(then.policy.get("standalone_modules"))) - standalone):
+        if name in modules:
+            yield f"standalone_modules lost {name!r}, which it held at {then.label}"
+
+    declared = {package.root: package for package in ownership.packages}
+    for root, (role, public, owned_descendants) in sorted(_packages(then.policy, modules).items()):
+        # A package may go when its code goes.
+        if root not in modules:
+            continue
+        package = declared.get(root)
+        if package is None:
+            yield (
+                f"package root {root!r} was declared at {then.label} and is not now, "
+                "so another package would absorb its modules"
+            )
+            continue
+        if package.role != role:
+            yield f"package {root!r} had role {role!r} at {then.label} and now has {package.role!r}"
+        if package.public_modules and not public:
+            yield f"package {root!r} was private at {then.label} and now exposes a public module"
+        if package.include_descendants and not owned_descendants:
+            yield f"package {root!r} now owns its descendants, which it did not at {then.label}"
+
+
+def _source_roots(policy: dict[str, Any]) -> dict[tuple[str, str], str]:
+    """Map each source root, reduced to the directory its module names start from, to how it was stated.
+
+    ``src/app`` as ``app`` and ``src`` as a flat root give the files the same
+    names, so restating one as the other is not a change.
+    """
+    roots = {}
+    for entry in _tables(policy.get("source_roots")):
+        path, module = entry.get("path"), entry.get("module")
+        if not isinstance(path, str) or not isinstance(module, str):
+            continue
+        directories = [part for part in path.split("/") if part not in ("", ".")]
+        names = [part for part in module.split(".") if part]
+        while directories and names and directories[-1] == names[-1]:
+            directories.pop()
+            names.pop()
+        roots["/".join(directories), ".".join(names)] = f"{path!r} as module {module!r}"
+    return roots
+
+
+def _packages(
+    policy: dict[str, Any], modules: dict[str, SourceModule]
+) -> dict[str, tuple[object, bool, bool]]:
+    """Map each package root a policy declares to its role, whether it is public, and whether it owns descendants.
+
+    A family is expanded over today's tree: what matters is which of today's
+    packages the committed policy would have declared.
+    """
+    packages: dict[str, tuple[object, bool, bool]] = {}
+    for entry in _tables(policy.get("packages")):
+        if isinstance(root := entry.get("root"), str):
+            public = bool(_strings(entry.get("public_modules")))
+            packages[root] = (entry.get("role"), public, entry.get("include_descendants") is not False)
+    for family in _tables(policy.get("package_families")):
+        pattern = family.get("root_pattern")
+        if not isinstance(pattern, str) or not pattern.endswith(".*"):
+            continue
+        prefix = pattern.removesuffix(".*")
+        public = bool(_strings(family.get("public_modules")))
+        for module in modules.values():
+            if module.is_package and module.name.rpartition(".")[0] == prefix:
+                packages.setdefault(module.name, (family.get("role"), public, True))
+    return packages
 
 
 def _loosened_budgets(then: _State, now: _State) -> Iterator[str]:

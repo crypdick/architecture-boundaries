@@ -35,14 +35,14 @@ Add the hook to `prek.toml`, pinned to a release tag:
 ```toml
 [[repos]]
 repo = "https://github.com/crypdick/architecture-boundaries"
-rev = "v6.0.0"
+rev = "v7.0.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
 
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+https://github.com/crypdick/architecture-boundaries@v6.0.0" architecture-boundaries
+uvx --from "git+https://github.com/crypdick/architecture-boundaries@v7.0.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
@@ -113,6 +113,11 @@ These are rules, not options.
 - **Debt shrinks.** Baseline entries are exact, carry a reason, and fail when stale.
 - **Nothing loosens.** The policy and the baseline may not grant more than Git
   history already holds. Editing them is not a way past a finding.
+- **The map is held too.** Source roots, declared packages, and each package's
+  role are fixed by history. Redrawing the packages removes a finding as surely as
+  an exemption does, so it is not allowed either.
+- **One name for scanned code.** A symlink to scanned code fails, and so does a
+  scanned module importing a file listed in `unchecked`.
 - **History is required.** With commits but no reachable base ref, the check fails
   rather than skip the comparison.
 - **No line suppressions.** Exceptions live in the policy or the baseline.
@@ -121,7 +126,7 @@ These are rules, not options.
 
 Unknown fields, malformed types, duplicate list entries, and stale declarations fail.
 
-- `version`: integer equal to the checker's major version, `6` for release 6.x.
+- `version`: integer equal to the checker's major version, `7` for release 7.x.
   Any other value fails. Upgrading to a new major means reviewing its release
   notes and setting the number by hand; see [Ratchet](#ratchet).
 - `source_roots`: nonempty array of `{path, module, exclude?}`. Paths are exact
@@ -164,7 +169,8 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
 - `package_max_lines`: optional integer, at least 500. Limits the code lines in the
   modules each package owns; a nested package with its own declaration counts
   separately. A code line is any line that is neither blank nor only a comment, so
-  docstrings count. Omitting the field disables the budget.
+  docstrings count. A line holding several statements counts once for each, so
+  joining statements with `;` saves nothing. Omitting the field disables the budget.
 - `standalone_modules`: optional exact module list. These may import only the
   standard library: no first-party siblings, no third-party packages.
 - `stdlib_only`: optional boolean, default false. Every scanned module may import
@@ -183,7 +189,7 @@ multiset: repeat a target for repeated occurrences. New targets, growth, and
 stale or reduced entries fail. Changing either role invalidates the entry.
 
 ```toml
-version = 6 # the checker's major version, as in the policy
+version = 7 # the checker's major version, as in the policy
 
 [[violations]]
 importer = "app.adapter.api"
@@ -234,6 +240,14 @@ it. So the checker also reads `architecture.toml` and the baseline at two commit
 is used, not the base tip, so a branch never fails for what the base tightened
 after the branch forked. Relative to each commit:
 
+- No source root may disappear or name its modules differently. Restating a root
+  one level up or down, such as `src/app` as `app` and `src` as a flat root, is
+  not a change.
+- A package declared at the commit stays declared while its root module exists,
+  keeps its role, stays private if it was private, and may not start owning its
+  descendants. Packages in a `package_families` entry are held the same way.
+- `stdlib_only` may not be turned off, and `standalone_modules` may not lose a
+  module that still exists.
 - `composition_roots` may not gain a module.
 - `file_overrides`, `dynamic_loading`, and `unchecked` may not gain a key.
 - No source root may gain an `exclude` pattern.
@@ -257,9 +271,15 @@ committing with `--no-verify` may loosen the policy or the baseline. That includ
 a refactor that moves recorded debt to another key, such as renaming a module that
 has a `violations` entry or changing a package's role.
 
+New packages and new roles are free: carving a package out of another, or adding
+one with its code, needs no permission. Deleting a package's code frees its
+declaration.
+
 A commit binds only when its policy carries the same `version` as the working
-tree. A repository with no commits, a commit without the policy, and a commit
-under another major version are not compared. Adopting the checker, or a new major
+tree. A repository with no commits, a commit from before the policy first existed,
+and a commit under another major version are not compared. A commit that deleted
+the policy is not such a commit: once history holds the policy, a commit without
+it fails the check, so the policy cannot be removed and restored looser. Adopting the checker, or a new major
 version of it, is therefore one visible commit in which debt may be recorded
 again; every commit after it is held.
 
@@ -299,8 +319,17 @@ values are caught when imported or assigned from a plain alias; a class, contain
 or function that holds a module is not. Names added through `globals()` or a module
 `__getattr__` are not seen.
 
-Files listed in `unchecked` are not parsed at all. A registered `dynamic_loading`
-module may load anything.
+Files listed in `unchecked` are not parsed at all. A scanned module importing one
+is caught only when the import spells its path from the repository top. A
+registered `dynamic_loading` module may load anything.
+
+The checker reads the working tree, not the index. Run it from a hook runner that
+stashes unstaged changes, as prek and pre-commit do, or a commit can record a
+policy the check never read. It doesn't see a `sys.path` change that gives
+first-party code another import name.
+
+New roles are free, so same-role packages that must not import each other can be
+given a role each. The role table is short enough to review; nothing else stops it.
 
 ## Develop
 

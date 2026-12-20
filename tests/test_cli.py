@@ -925,6 +925,81 @@ reason = "Migrate caller with domain facade."
         )
         self.assert_passes()
 
+    def test_structure_may_not_be_redrawn_past_a_commit(self) -> None:
+        self.configure('stdlib_only = true\nstandalone_modules = ["acme.sibling"]')
+        self.commit()
+        self.assert_passes()
+        committed = self.policy
+        domain = 'role = "domain"\npublic_modules = ["acme.domain.api"]'
+        absorbed = committed.replace("include_descendants = false\n", "").replace(
+            f'[[packages]]\nname = "domain"\nroot = "acme.domain"\n{domain}\n', ""
+        )
+        for redrawn, findings in (
+            (
+                # Renaming the prefix would make every acme import look third-party.
+                committed.replace('"acme', '"xacme').replace('path = "src/xacme"', 'path = "src/acme"'),
+                ["source_roots scanned 'src/acme' as module 'acme' at HEAD and no longer does"],
+            ),
+            (
+                absorbed,
+                [
+                    "package root 'acme.domain' was declared at HEAD and is not now",
+                    "package 'acme' now owns its descendants, which it did not at HEAD",
+                ],
+            ),
+            (
+                committed.replace(domain, domain.replace('"domain"', '"adapter"', 1)),
+                ["package 'acme.domain' had role 'domain' at HEAD and now has 'adapter'"],
+            ),
+            (
+                committed.replace(
+                    'root = "acme.entry"\nrole = "adapter"\npublic_modules = []',
+                    'root = "acme.entry"\nrole = "adapter"\npublic_modules = ["acme.entry"]',
+                ),
+                ["package 'acme.entry' was private at HEAD and now exposes a public module"],
+            ),
+            (committed.replace("stdlib_only = true\n", ""), ["stdlib_only was on at HEAD and is now off"]),
+            (
+                committed.replace('standalone_modules = ["acme.sibling"]\n', ""),
+                ["standalone_modules lost 'acme.sibling', which it held at HEAD"],
+            ),
+        ):
+            with self.subTest(findings=findings):
+                self.write("src/acme/entry.py", 'Entry = 1\n__all__ = ["Entry"]\n')
+                self.policy = redrawn
+                for finding in findings:
+                    self.assert_ratchet("architecture.toml", finding)
+        self.write("src/acme/entry.py", "")
+        # Restating a root one level up names every module as before.
+        self.policy = committed.replace('{path = "src/acme", module = "acme"}', '{path = "src", module = ""}')
+        self.assert_passes()
+        # A package may be carved out of another, and may go when its code goes.
+        carved = '[[packages]]\nname = "carved"\nroot = "acme.adapter.internal"\nrole = "adapter"\npublic_modules = []\n'
+        gone = '[[packages]]\nname = "entry"\nroot = "acme.entry"\nrole = "adapter"\npublic_modules = []\n'
+        (self.root / "src/acme/entry.py").unlink()
+        self.policy = committed.replace(gone, carved)
+        self.assert_passes()
+
+    def test_removed_policy_cannot_come_back_looser(self) -> None:
+        self.commit()
+        self.git("rm", "--cached", "--quiet", "architecture.toml")
+        self.git("commit", "--quiet", "-m", "x")
+        self.assert_ratchet(
+            "architecture.toml", "architecture.toml is absent at HEAD, but an earlier commit held it"
+        )
+
+    def test_scanned_code_has_one_import_name_and_imports_nothing_unchecked(self) -> None:
+        (self.root / "src/zdomain").symlink_to(self.root / "src/acme/domain", target_is_directory=True)
+        output = self.assert_rejected("src/zdomain: architecture-unchecked:")
+        self.assertIn("symlink to scanned code gives it a second import name", output)
+        (self.root / "src/zdomain").unlink()
+        self.policy += '\n[unchecked]\n"scripts/**" = "Operator scripts."\n'
+        self.write("scripts/blob.py", "")
+        self.assert_passes()
+        self.write("src/acme/entry.py", "import scripts.blob\n")
+        output = self.assert_rejected("architecture-unchecked: 'scripts.blob' is unchecked code")
+        self.assertIn("src/acme/entry.py:1:", output)
+
     def test_violation_debt_may_not_grow_past_a_commit(self) -> None:
         entry = """
 [[violations]]
@@ -1140,18 +1215,18 @@ public_modules = []
         self.write("architecture-baseline.toml", f"{VERSION}\n{entries}")
 
     def test_package_line_budget_counts_code_and_holds_a_ceiling(self) -> None:
-        # Every count is one above internal.py: the domain facade holds one code line.
+        # Every count is two above internal.py: the fixture facade holds two statements.
         self.configure("package_max_lines = 500")
-        self.write("src/acme/domain/internal.py", "# comment\n\n" + code(499))
+        self.write("src/acme/domain/internal.py", "# comment\n\n" + code(498))
         self.assert_passes()
-        self.write("src/acme/domain/internal.py", code(500))
+        self.write("src/acme/domain/internal.py", code(499))
         output = self.assert_rejected("src/acme/domain/__init__.py: architecture-package-size:")
         self.assertIn("package 'acme.domain' has 501 code lines; limit is 500", output)
         self.package_lines(domain=1000)
         self.assert_passes()
-        self.write("src/acme/domain/internal.py", code(999))
+        self.write("src/acme/domain/internal.py", code(998))
         self.assert_passes()
-        self.write("src/acme/domain/internal.py", code(1000))
+        self.write("src/acme/domain/internal.py", code(999))
         self.assert_rejected("has 1001 code lines; its recorded ceiling is 1000")
         self.write("src/acme/domain/internal.py", "")
         self.assertIn("remove it", self.assert_rejected("architecture-baseline-stale"))
@@ -1162,7 +1237,7 @@ public_modules = []
 
     def test_package_line_ceiling_is_the_count_rounded_up_to_a_step(self) -> None:
         self.configure("package_max_lines = 500")
-        self.write("src/acme/domain/internal.py", code(500))
+        self.write("src/acme/domain/internal.py", code(499))
         # Neither the exact count nor a roomier multiple: one value is valid.
         for ceiling in (501, 1500):
             with self.subTest(ceiling=ceiling):
@@ -1170,24 +1245,24 @@ public_modules = []
                 output = self.assert_rejected("architecture-baseline.toml: architecture-baseline-stale:")
                 self.assertIn(f"entry 'acme.domain' is {ceiling} for 501 code lines; set it to 1000", output)
         # A package that shrinks past a step must take its ceiling down with it.
-        self.write("src/acme/domain/internal.py", code(1200))
+        self.write("src/acme/domain/internal.py", code(1199))
         self.package_lines(domain=1500)
         self.assert_passes()
-        self.write("src/acme/domain/internal.py", code(999))
+        self.write("src/acme/domain/internal.py", code(998))
         self.assert_rejected("entry 'acme.domain' is 1500 for 1000 code lines; set it to 1000")
 
     def test_package_line_ceilings_only_go_down(self) -> None:
         self.configure("package_max_lines = 1000")
-        self.write("src/acme/domain/internal.py", code(1000))
+        self.write("src/acme/domain/internal.py", code(999))
         self.package_lines(domain=1500)
         self.assert_passes()
         self.commit()
         self.assert_passes()
-        self.write("src/acme/domain/internal.py", code(1500))
+        self.write("src/acme/domain/internal.py", code(1499))
         self.package_lines(domain=2000)
         output = self.assert_rejected("architecture-baseline.toml: architecture-ratchet:")
         self.assertIn("package-line ceilings total 2000, above the 1500 allowed by HEAD", output)
-        self.write("src/acme/domain/internal.py", code(1000))
+        self.write("src/acme/domain/internal.py", code(999))
         self.package_lines(domain=1500)
         for loosened, finding in (
             ("package_max_lines = 1001", "package_max_lines was 1000 at HEAD and rose to 1001"),
@@ -1199,7 +1274,7 @@ public_modules = []
                 self.assert_rejected(f"architecture.toml: architecture-ratchet: {finding}")
                 self.policy = committed
         # A second package cannot buy its way past a limit that was already in force.
-        self.write("src/acme/adapter/internal.py", code(1000))
+        self.write("src/acme/adapter/internal.py", code(999))
         self.package_lines(domain=1500, adapter=1500)
         self.assert_rejected("package-line ceilings total 3000, above the 2000 allowed by HEAD")
         # Moving code moves its debt: the total did not rise, so a rename passes.
@@ -1217,18 +1292,23 @@ public_modules = []
 
     def test_split_may_round_each_new_ceiling_up_one_step(self) -> None:
         self.configure("package_max_lines = 500")
-        self.write("src/acme/domain/internal.py", code(1099))
+        self.write("src/acme/domain/internal.py", code(1098))
         self.package_lines(domain=1500)
         self.commit()
         self.assert_passes()
         # Two halves of 550 lines each round up to 1000: one step more than the whole did.
-        self.write("src/acme/domain/internal.py", code(549))
-        self.write("src/acme/adapter/internal.py", code(549))
+        self.write("src/acme/domain/internal.py", code(548))
+        self.write("src/acme/adapter/internal.py", code(548))
         self.package_lines(domain=1000, adapter=1000)
         self.assert_passes()
         self.write("src/acme/entry.py", code(501))
         self.package_lines(domain=1000, adapter=1000, entry=1000)
         self.assert_rejected("package-line ceilings total 3000, above the 2500 allowed by HEAD")
+
+    def test_statements_joined_on_one_line_count_separately(self) -> None:
+        self.configure("package_max_lines = 500")
+        self.write("src/acme/domain/internal.py", "; ".join(["A = 1"] * 600) + "\n")
+        self.assert_rejected("package 'acme.domain' has 602 code lines; limit is 500")
 
     def test_api_budget_counts_declared_exports(self) -> None:
         self.enable_api_budget(2)

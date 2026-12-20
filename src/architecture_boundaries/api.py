@@ -11,7 +11,7 @@ from .boundaries import collect_dependencies, find_violations, stale_composition
 from .budgets import check_inbound_budgets
 from .cycles import package_cycles, role_cycles
 from .diagnostics import ConfigError, Diagnostic
-from .discovery import check_unchecked, discover_modules
+from .discovery import check_aliases, check_unchecked, check_unchecked_imports, discover_modules
 from .facades import check_api_widths, check_contracts, check_star_imports, read_facades
 from .imports import scan_imports
 from .ownership import resolve_ownership
@@ -44,7 +44,8 @@ def check_architecture(
     if not diagnostics:
         baseline = load_baseline(baseline_path)
         imports, diagnostics = scan_imports(modules)
-        diagnostics.extend(check_ratchet(root, policy_path, baseline_path, base))
+        diagnostics.extend(check_ratchet(root, policy_path, baseline_path, base, modules, ownership))
+        diagnostics.extend(check_unchecked_imports(policy, modules, imports))
         diagnostics.extend(check_import_limits(policy, modules, imports))
         dependencies, unresolved = collect_dependencies(modules, imports, ownership)
         diagnostics.extend(unresolved)
@@ -60,6 +61,7 @@ def check_architecture(
         diagnostics.extend(check_api_widths(policy, modules, exports, baseline))
         diagnostics.extend(check_package_sizes(policy, modules, ownership, baseline))
     diagnostics.extend(check_unchecked(policy, modules))
+    diagnostics.extend(check_aliases(policy, modules))
     return sorted({_relative_to(root, diagnostic) for diagnostic in diagnostics})
 
 
