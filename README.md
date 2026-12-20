@@ -36,14 +36,14 @@ Add the hook to `prek.toml`, pinned to a release tag:
 ```toml
 [[repos]]
 repo = "https://github.com/crypdick/architecture-boundaries"
-rev = "v7.0.0"
+rev = "v8.0.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
 
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+https://github.com/crypdick/architecture-boundaries@v7.0.0" architecture-boundaries
+uvx --from "git+https://github.com/crypdick/architecture-boundaries@v8.0.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
@@ -150,7 +150,7 @@ These are rules, not options.
 
 Unknown fields, malformed types, duplicate list entries, and stale declarations fail.
 
-- `version`: integer equal to the checker's major version, `7` for release 7.x.
+- `version`: integer equal to the checker's major version, `8` for release 8.x.
   Any other value fails. Upgrading to a new major means reviewing its release
   notes and setting the number by hand; see [Ratchet](#ratchet).
 - `source_roots`: nonempty array of `{path, module, exclude?}`. Paths are exact
@@ -218,7 +218,7 @@ stale or reduced entries fail. Changing either role invalidates the entry. An
 internal package is recorded under its anchor's role.
 
 ```toml
-version = 7 # the checker's major version, as in the policy
+version = 8 # the checker's major version, as in the policy
 
 [[violations]]
 importer = "app.adapter.api"
@@ -276,7 +276,8 @@ after the branch forked. Relative to each commit:
   keeps its role, stays private if it was private, and may not start owning its
   descendants. Packages in a `package_families` entry are held the same way.
 - A package with a role may drop it and become internal, which only narrows who
-  may import it. An internal package may not gain a role.
+  may import it, unless its anchor's role may depend on a role its own could not.
+  Its own former role does not count. An internal package may not gain a role.
 - `roles` may not gain a role.
 - `stdlib_only` may not be turned off, and `standalone_modules` may not lose a
   module that still exists.
@@ -292,7 +293,8 @@ after the branch forked. Relative to each commit:
 - `package_lines` ceilings may not add up to more than they did. The total is
   held, not each ceiling, so renaming or splitting an oversized package passes:
   its debt moves with the code. Each part of a split rounds up on its own, so the
-  total may rise by 500 for each entry the baseline gains.
+  total may rise by 500 for each entry the baseline gains, and must fall by 500
+  for each it loses, so merging the parts back gains nothing.
 
 Tightening is free: remove entries, lower counts, lower budgets. An optional budget
 that was unset at the commit may be switched on with the debt it finds. A lowered budget
@@ -368,9 +370,8 @@ policy the check never read.
 `getattr(sys, "path")`, `site.addsitedir`, a `.pth` file, or `PYTHONPATH`, each of
 which also gives first-party code another import name.
 
-A package that drops its role to become internal takes its anchor's role, and a
-package carved out of another may declare any existing role. Either changes which
-roles those modules may import; the ratchet does not hold it.
+A package carved out of another may declare any existing role, which changes
+which roles its modules may import; the ratchet does not hold it.
 
 ## Develop
 

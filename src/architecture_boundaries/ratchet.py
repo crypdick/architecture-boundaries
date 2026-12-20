@@ -224,6 +224,13 @@ def _loosened_structure(
         if name in modules:
             yield f"standalone_modules lost {name!r}, which it held at {then.label}"
 
+    yield from _redrawn_packages(then, now, modules, ownership)
+
+
+def _redrawn_packages(
+    then: _State, now: _State, modules: dict[str, SourceModule], ownership: Ownership
+) -> Iterator[str]:
+    """Hold each package the commit declared: still declared, same role, no wider, no larger."""
     declared = {package.root: package for package in ownership.packages}
     for root, (role, public, owned_descendants) in sorted(_packages(then.policy, modules).items()):
         # A package may go when its code goes.
@@ -236,14 +243,27 @@ def _loosened_structure(
                 "so another package would absorb its modules"
             )
             continue
-        # Nesting only narrows who may import a package, so a global package may become internal.
+        # Nesting only narrows who may import a package, so a global package may become internal,
+        # unless its anchor's role would let it import what its own role did not.
         if package.enclosing is None and package.role != role:
             was = "was internal" if role is None else f"had role {role!r}"
             yield f"package {root!r} {was} at {then.label} and now has role {package.role!r}"
+        elif isinstance(role, str) and package.role != role:
+            roles = _table(now.policy.get("roles"))
+            gained = _allowed(roles, package.role) - _allowed(roles, role) - {role}
+            if gained:
+                yield (
+                    f"package {root!r} had role {role!r} at {then.label} and as an internal package takes "
+                    f"role {package.role!r}, which may also depend on {', '.join(sorted(gained))}"
+                )
         if package.public_module and not public:
             yield f"package {root!r} was private at {then.label} and now exposes a public module"
         if package.include_descendants and not owned_descendants:
             yield f"package {root!r} now owns its descendants, which it did not at {then.label}"
+
+
+def _allowed(roles: dict[str, Any], role: str) -> set[str]:
+    return set(_strings(_table(roles.get(role)).get("allowed_dependencies")))
 
 
 def _source_roots(policy: dict[str, Any]) -> dict[tuple[str, str], str]:
@@ -279,23 +299,18 @@ def _packages(
     packages: dict[str, tuple[object, bool, bool]] = {}
     for entry in _tables(policy.get("packages")):
         if isinstance(root := entry.get("root"), str):
-            public = _was_public(entry)
+            public = entry.get("public") is True
             packages[root] = (entry.get("role"), public, entry.get("include_descendants") is not False)
     for family in _tables(policy.get("package_families")):
         pattern = family.get("root_pattern")
         if not isinstance(pattern, str) or not pattern.endswith(".*"):
             continue
         prefix = pattern.removesuffix(".*")
-        public = _was_public(family)
+        public = family.get("public") is True
         for module in modules.values():
             if module.is_package and module.name.rpartition(".")[0] == prefix:
                 packages.setdefault(module.name, (family.get("role"), public, True))
     return packages
-
-
-def _was_public(entry: dict[str, Any]) -> bool:
-    # A commit from before ``public`` replaced ``public_modules`` listed the modules instead.
-    return entry.get("public") is True or bool(_strings(entry.get("public_modules")))
 
 
 def _loosened_budgets(then: _State, now: _State) -> Iterator[str]:
@@ -378,7 +393,8 @@ def _grown_package_lines(then: _State, now: _State) -> Iterator[str]:
         for package, ceiling in ceilings.items()
         if package not in before and limit_after < limit_before and ceiling <= ceiling_for(limit_before)
     ]
-    added = max(0, len(ceilings) - len(newly_covered) - len(before))
+    # Signed, so merging the parts back gives the step up again.
+    added = len(ceilings) - len(newly_covered) - len(before)
     allowed = sum(before.values()) + sum(newly_covered) + added * CEILING_STEP
     total = sum(ceilings.values())
     if total > allowed:

@@ -1604,6 +1604,34 @@ public = false
             "package 'acme.domain.rules' was private at HEAD and now exposes a public module",
         )
 
+    def test_becoming_internal_may_not_widen_what_a_package_imports(self) -> None:
+        for filename in ("__init__", "api"):
+            self.write(f"src/acme/adapter/sub/{filename}.py", "")
+        roled = '[[packages]]\nname = "sub"\nroot = "acme.adapter.sub"\nrole = "plugin"\npublic = true\n'
+        self.policy += f"[roles.plugin]\nallowed_dependencies = []\n{roled}"
+        self.commit()
+        self.assert_passes()
+        # The adapter role may depend on domain; the plugin role could not.
+        self.policy = self.policy.replace(roled, roled.replace('role = "plugin"\n', ""))
+        self.assert_ratchet(
+            "architecture.toml",
+            "package 'acme.adapter.sub' had role 'plugin' at HEAD and as an internal package takes "
+            "role 'adapter', which may also depend on domain",
+        )
+
+    def test_merging_a_split_package_back_gives_up_its_step(self) -> None:
+        self.configure("package_max_lines = 500")
+        self.write("src/acme/domain/internal.py", code(998))
+        self.write("src/acme/adapter/internal.py", code(998))
+        self.package_lines(domain=1000, adapter=1000)
+        self.commit()
+        self.assert_passes()
+        # 2,000 lines in one package again: the two ceilings held 2,000, one entry fewer holds 1,500.
+        self.write("src/acme/domain/internal.py", code(1996))
+        self.write("src/acme/adapter/internal.py", "")
+        self.package_lines(domain=2000)
+        self.assert_rejected("package-line ceilings total 2000, above the 1500 allowed by HEAD")
+
     def test_documented_starter_passes_and_rejects_a_private_import(self) -> None:
         # The starter names its own tree; the shared fixture's would be unaccounted for.
         shutil.rmtree(self.root / "src/acme")

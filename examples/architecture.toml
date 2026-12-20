@@ -1,5 +1,5 @@
 # Starter, not a universal architecture. Rename units and roles after tracing imports.
-version = 7
+version = 8
 source_roots = [
   {path = "src/app", module = "app"},
   {path = "tests", module = "tests"},
