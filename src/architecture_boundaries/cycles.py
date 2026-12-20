@@ -15,8 +15,8 @@ if TYPE_CHECKING:
 
 
 def role_cycles(policy: Policy) -> list[Diagnostic]:
-    """Reject cycles between distinct roles; a role may still allow itself."""
-    graph = {name: role.allowed - {name} for name, role in policy.roles.items()}
+    """Reject cycles in the declared role graph; the policy loader already rejects self-allowing roles."""
+    graph = {name: role.allowed for name, role in policy.roles.items()}
     return [
         Diagnostic(
             policy.path.as_posix(),
