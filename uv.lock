@@ -4,7 +4,7 @@ requires-python = ">=3.11"
 
 [[package]]
 name = "architecture-boundaries"
-version = "4.1.0"
+version = "5.0.0"
 source = { editable = "." }
 
 [package.dev-dependencies]
