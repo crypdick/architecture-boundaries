@@ -12,19 +12,18 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _DEFAULT_GUIDANCE = "Depend on the declared inward contract or assemble at an exact composition root."
-_REQUIRED = {"version", "source_roots", "roles", "packages"}
+_REQUIRED = {"version", "source_roots", "roles", "packages", "api_max_exports"}
 _OPTIONAL = {
     "package_families",
     "composition_roots",
     "default_violation_guidance",
     "root_module_max_inbound_importers",
-    "api_max_exports",
     "package_max_lines",
     "file_overrides",
-    "check_package_cycles",
     "standalone_modules",
     "dynamic_loading",
     "stdlib_only",
+    "unchecked",
 }
 
 
@@ -75,12 +74,13 @@ class Policy:
     default_violation_guidance: str
     inbound_importer_limit: int | None
     unbounded_inbound_paths: frozenset[str]
-    api_export_limit: int | None
+    api_export_limit: int
     package_line_limit: int | None
-    check_package_cycles: bool
     standalone_modules: frozenset[str]
     dynamic_loading: frozenset[str]
     stdlib_only: bool
+    unchecked: tuple[str, ...]
+    """Paths and ``/**`` subtrees whose Python files are deliberately left unscanned."""
 
 
 def load_policy(root: Path, path: Path) -> Policy:
@@ -93,9 +93,6 @@ def load_policy(root: Path, path: Path) -> Policy:
     unbounded = _unbounded_inbound_paths(raw.get("file_overrides", {}))
     if unbounded and limit is None:
         raise ConfigError("file_overrides require root_module_max_inbound_importers")
-    api_limit = raw.get("api_max_exports")
-    if api_limit is not None:
-        schema.positive_int(api_limit, "api_max_exports")
     line_limit = raw.get("package_max_lines")
     if line_limit is not None:
         schema.positive_int(line_limit, "package_max_lines")
@@ -120,14 +117,14 @@ def load_policy(root: Path, path: Path) -> Policy:
         ),
         inbound_importer_limit=limit,
         unbounded_inbound_paths=unbounded,
-        api_export_limit=api_limit,
+        api_export_limit=schema.positive_int(raw["api_max_exports"], "api_max_exports"),
         package_line_limit=line_limit,
-        check_package_cycles=schema.boolean(raw.get("check_package_cycles", False), "check_package_cycles"),
         standalone_modules=frozenset(
             schema.module_names(raw.get("standalone_modules", []), "standalone_modules")
         ),
         dynamic_loading=_dynamic_loading(raw.get("dynamic_loading", {})),
         stdlib_only=schema.boolean(raw.get("stdlib_only", False), "stdlib_only"),
+        unchecked=_unchecked(raw.get("unchecked", {})),
     )
 
 
@@ -164,6 +161,9 @@ def _roles(value: object) -> dict[str, Role]:
             entry, where, {"allowed_dependencies", "violation_guidance"}, {"allowed_dependencies"}
         )
         allowed = frozenset(schema.strings(item["allowed_dependencies"], f"{where}.allowed_dependencies"))
+        # Peers of one role stay strangers: a self-allowing role would open its whole layer.
+        if name in allowed:
+            raise ConfigError(f"{where} must not allow itself")
         unknown = allowed - entries.keys()
         if unknown:
             raise ConfigError(f"{where} allows unknown role(s): {', '.join(sorted(unknown))}")
@@ -234,3 +234,12 @@ def _dynamic_loading(value: object) -> frozenset[str]:
         schema.reason(reason, f"dynamic_loading.{name}")
         modules.add(schema.module_name(name, "dynamic_loading key"))
     return frozenset(modules)
+
+
+def _unchecked(value: object) -> tuple[str, ...]:
+    patterns = []
+    for pattern, reason in schema.mapping(value, "unchecked").items():
+        schema.reason(reason, f"unchecked.{pattern!r}")
+        schema.repo_path(pattern.removesuffix("/**"), "unchecked key")
+        patterns.append(pattern)
+    return tuple(patterns)

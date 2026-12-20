@@ -34,7 +34,7 @@ class Baseline:
     package_lines: dict[str, int] = field(default_factory=dict)
     """Ceiling on code lines for each over-budget package, by package root."""
     api_exports: dict[str, int] = field(default_factory=dict)
-    """Recorded exported-name count for each over-budget ``api`` module, by module name."""
+    """Recorded exported-name count for each over-budget public module, by module name."""
 
 
 def load_baseline(path: Path) -> Baseline:
@@ -94,7 +94,7 @@ def _violation(entry: object, where: str) -> tuple[ViolationKey, Counter[str]]:
         schema.module_name(item["importer"], f"{where}.importer"),
         schema.module_name(item["importer_role"], f"{where}.importer_role"),
         schema.module_name(item["target_role"], f"{where}.target_role"),
-        schema.choice(item["rule"], f"{where}.rule", ("visibility", "direction")),
+        schema.choice(item["rule"], f"{where}.rule", ("visibility", "direction", "composition")),
         schema.choice(
             item["kind"], f"{where}.kind", ("runtime-import", "type-checking-import", "attribute-access")
         ),

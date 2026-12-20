@@ -4,8 +4,13 @@ source_roots = [
   {path = "src/app", module = "app"},
   {path = "tests", module = "tests"},
 ]
+# Keep a root only while it wires something private; an unused exemption fails.
 composition_roots = ["app.cli"]
-check_package_cycles = true
+api_max_exports = 20
+
+# Every Python file outside the source roots needs an entry here, with a reason:
+# [unchecked]
+# "scripts/**" = "One-off operator scripts; nothing imports them."
 
 [roles.core]
 allowed_dependencies = []

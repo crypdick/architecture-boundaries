@@ -64,28 +64,49 @@ generates a baseline: every exception is written and justified by hand.
 These are rules, not options.
 
 - **Every module is owned.** An unclassified module fails the check.
+- **Every Python file is accounted for.** A file Git lists is either scanned under
+  a source root or named in `unchecked` with a reason. Nothing is skipped silently.
 - **One facade.** A multi-module package with any public surface exposes exactly
   `<package>.api`. Single-module packages expose their root. An empty list means
   private-only.
-- **Facades declare their surface.** Every `<package>.api` assigns `__all__` exactly
-  once, at top level, to a literal list or tuple of distinct strings. Extending,
-  recomputing, or reading it elsewhere in the module fails.
-- **`__all__` is the contract.** Another package may take only names a facade lists
-  in `__all__`, whether by `from pkg.api import name` or by attribute access. The
-  owning package and composition roots are exempt.
-- **Facades stay narrow.** With `api_max_exports` set, `__all__` may hold at most
-  that many names. No package gets its own limit.
+- **Public modules declare their surface.** Every declared public module, facade
+  or single-module root, assigns `__all__` exactly once, at top level, to a literal
+  list or tuple of distinct strings. Extending, recomputing, or reading it
+  elsewhere in the module fails.
+- **Exported names are real, and are not modules.** A top-level statement of the
+  public module must bind each name in `__all__`: an import, `def`, `class`, or
+  assignment. A name bound to a scanned module or package fails, because one such
+  name would hand callers every name in that file.
+- **`__all__` is the contract.** Another package may take only names a public
+  module lists in `__all__`, whether by `from pkg.api import name` or by attribute
+  access. Of the dunder names, only `__name__`, `__doc__`, `__file__`, `__all__`,
+  and `__version__` are open. The owning package and composition roots are exempt.
+- **No namespace reflection.** `__dict__` or `__globals__` anywhere in an attribute
+  chain rooted at an imported first-party name fails in every scanned module,
+  including the owning package and composition roots.
+- **Public modules stay narrow.** `__all__` may hold at most `api_max_exports`
+  names. The limit is required, and no package gets its own.
 - **Packages stay small.** With `package_max_lines` set, a package may hold at most
   that many code lines. An oversized package gets a recorded ceiling.
 - **No star imports.** `from x import *` fails in every scanned module, whatever
   it imports from.
-- **Same-role peers are strangers.** Cross-package imports between packages of
-  one role need that role listed in its own `allowed_dependencies`.
+- **Same-role peers are strangers.** Packages of one role may not import each
+  other. A role cannot list itself in `allowed_dependencies`; peers that must
+  share code move it into a role both may depend on.
 - **`TYPE_CHECKING` imports count.** Both gates apply; the kind only labels the finding.
 - **Attribute access is an import.** `import app.core.api` then `app.core.internal.x`
   depends on `app.core.internal`: both gates apply, as kind `attribute-access`.
-- **Roles form a DAG.** Cycles between distinct roles fail.
-- **Composition roots are exact modules.** Only they bypass the two gates.
+- **Roles form a DAG.** Cycles in the role graph fail.
+- **Packages form a DAG.** Actual import cycles between packages fail, including
+  type-checking and composition-root edges. No baseline records one.
+- **Composition roots are exact, private, and used.** Only they bypass the two
+  gates and the contract. A root cannot be a declared public module. Only another
+  root may import one, even inside its own package, so exempt imports cannot be
+  passed back out. A root whose imports would all pass without the exemption fails
+  as stale.
+- **Unreadable loader targets need registration.** A recognized loader call whose
+  target is not an absolute string literal fails unless its module is listed in
+  `dynamic_loading`. A literal target is an import like any other.
 - **Debt shrinks.** Baseline entries are exact, carry a reason, and fail when stale.
 - **Nothing loosens.** The policy and the baseline may not grant more than Git
   history already holds. Editing them is not a way past a finding.
@@ -105,10 +126,17 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
   root. Each root must discover at least one source. `exclude` holds exact relative
   paths or subtrees ending `/**`, not general globs. Git supplies tracked and
   non-ignored untracked Python files, so ignored build output is not scanned.
-  Symlinked source is rejected.
+  Symlinked source is rejected. `exclude` only keeps a file out of its own root: a
+  file another root discovers is scanned there, and a file no root discovers needs
+  an `unchecked` entry.
+- `unchecked`: optional table of Python files left unscanned. Keys are exact
+  repository-relative paths or subtrees ending `/**`; values are nonempty reasons.
+  Every `.py` file Git lists, tracked or untracked and not ignored, must be a
+  module some source root discovers or match an entry. Each entry must match at
+  least one file that no source root scans, or it is stale.
 - `roles`: nonempty table. Each role has `allowed_dependencies`, an exact list of
-  role names, and optional `violation_guidance` shown when another role wrongly
-  imports it.
+  other role names, and optional `violation_guidance` shown when another role
+  wrongly imports it. A role may not list itself.
 - `packages`: array of `{name, root, role, public_modules, include_descendants?}`.
   Roots are unique exact modules. The deepest root owns a module's descendants
   unless `include_descendants = false`. Public modules must exist and belong to
@@ -116,10 +144,11 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
 - `package_families`: optional array of `{name, root_pattern, role, public_modules}`.
   The only wildcard is a one-level `namespace.*`, expanding real package
   directories. Public templates may use `{root}`. Empty families fail.
-- `composition_roots`: optional exact module list. These modules bypass visibility
-  and direction, but not ownership, budgets, or package-cycle checks.
-- `check_package_cycles`: optional boolean, default false. Rejects actual import
-  cycles between packages, including type-checking and composition-root edges.
+- `composition_roots`: optional exact module list. These modules bypass visibility,
+  direction, and the `__all__` contract, but not ownership, budgets, package
+  cycles, or the reflection rule. None may be a declared public module, only
+  another root may import one, and each must make at least one import that needs
+  the exemption.
 - `default_violation_guidance`: optional remediation text for direction findings.
 - `root_module_max_inbound_importers`: optional positive integer. Limits distinct
   importing modules for each non-package `.py` directly inside a source root.
@@ -127,10 +156,8 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
 - `file_overrides`: optional table keyed by exact repository-relative path. Each
   entry holds `allow_unbounded_inbound_imports = true` and a nonempty `reason`.
   Overrides need the budget enabled and never relax outbound rules.
-- `api_max_exports`: optional positive integer. Limits the length of `__all__` in
-  each package's public `<root>.api` module; a single-module package exposing its
-  own root is not counted. Omitting the field disables the budget, not the
-  `__all__` requirement.
+- `api_max_exports`: required positive integer. Limits the length of `__all__` in
+  every declared public module.
 - `package_max_lines`: optional positive integer. Limits the code lines in the
   modules each package owns; a nested package with its own declaration counts
   separately. A code line is any line that is neither blank nor only a comment, so
@@ -139,15 +166,18 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
   standard library: no first-party siblings, no third-party packages.
 - `stdlib_only`: optional boolean, default false. Every scanned module may import
   only the standard library or first-party modules.
-- `dynamic_loading`: optional module-to-reason table. Permits recognized loader
-  calls under the standalone and stdlib-only constraints. Unused entries fail.
+- `dynamic_loading`: optional module-to-reason table. Permits a module's loader
+  calls whose target is not an absolute string literal and, under the standalone
+  and stdlib-only constraints, its loader calls of any kind. An entry for a module
+  with no such call fails.
 
 ## Baseline
 
-Each gate is recorded separately; one import breaking both gates needs two
-entries. `imports` is an exact multiset: repeat a target for repeated occurrences.
-New targets, growth, and stale or reduced entries fail. Changing either role
-invalidates the entry.
+Each rule is recorded separately; one import breaking two rules needs two
+entries. `rule` is `visibility`, `direction`, or `composition`, the last for a
+module that is not a composition root importing one. `imports` is an exact
+multiset: repeat a target for repeated occurrences. New targets, growth, and
+stale or reduced entries fail. Changing either role invalidates the entry.
 
 ```toml
 version = 4 # the checker's major version, as in the policy
@@ -156,7 +186,7 @@ version = 4 # the checker's major version, as in the policy
 importer = "app.adapter.api"
 importer_role = "adapter"
 target_role = "core"
-rule = "visibility" # or "direction"
+rule = "visibility" # or "direction", "composition"
 kind = "runtime-import" # or "type-checking-import", "attribute-access"
 count = 1
 imports = ["app.core.implementation"]
@@ -200,8 +230,8 @@ after the branch forked. Relative to each commit:
 - `composition_roots` may not gain a module.
 - `file_overrides`, `dynamic_loading`, and `unchecked` may not gain a key.
 - No source root may gain an `exclude` pattern.
-- `root_module_max_inbound_importers`, `api_max_exports`, and `package_max_lines`
-  may not rise or be removed.
+- `api_max_exports` may not rise. `root_module_max_inbound_importers` and
+  `package_max_lines` may not rise or be removed.
 - A role that existed at the commit may not gain an `allowed_dependencies` entry.
 - A `violations` entry may not gain an import, and no entry may appear.
 - A `root_module_inbound_imports` or `api_exports` count may not rise, and no
@@ -210,8 +240,8 @@ after the branch forked. Relative to each commit:
   held, not each ceiling, so renaming or splitting an oversized package passes:
   its debt moves with the code.
 
-Tightening is free: remove entries, lower counts, lower budgets. A budget that was
-unset at the commit may be switched on with the debt it finds. A lowered budget
+Tightening is free: remove entries, lower counts, lower budgets. An optional budget
+that was unset at the commit may be switched on with the debt it finds. A lowered budget
 may add entries for what it newly covers, each no higher than the old limit.
 
 Anything else that needs a new exception is a human decision: only a human
@@ -231,9 +261,13 @@ shallow clone, the check exits 2. Pass `--base`, or fetch full history.
 ## Limits
 
 The checker parses source with `ast` and never executes it. It follows static,
-relative, and re-exported imports, `TYPE_CHECKING` blocks, and string-literal
-`__import__(...)` and `importlib.import_module(...)` calls, including aliases.
-Import bindings are collected across the whole file regardless of scope.
+relative, and re-exported imports, `TYPE_CHECKING` blocks, and loader calls with
+string-literal targets, including aliases: `__import__(name)` with no other
+argument, `importlib.import_module(name)`, a relative `import_module` whose
+package is also a literal, and `pkgutil.resolve_name` in either its `pkg.mod:attr`
+or dotted form. The file loaders in `importlib.util` and `importlib.machinery`
+are recognized but never have a readable target. Import bindings are collected
+across the whole file regardless of scope.
 
 An attribute chain rooted at an import-bound name counts as a dependency on the
 longest scanned module it spells, unless an import in the same file already
@@ -241,13 +275,24 @@ targets that module. Each such module counts once per access line. Because scope
 is ignored, a local variable that rebinds an imported name is still treated as
 the import.
 
-It doesn't see `sys.modules[...]` lookups, `getattr` with a computed name, modules
-reached through an alias assigned from an import, computed dynamic targets,
-reassigned callables, reflection, subprocesses, or data-file access. The `__all__`
-contract covers `from` imports and attribute chains on a facade, not names fetched
-with `getattr` or passed around as objects. It does not check that the names in
-`__all__` exist, and does not see names added through `globals()` or a module
-`__getattr__`. Code outside the configured source roots is not checked.
+It doesn't see `sys.modules[...]` lookups, `getattr` or `vars` on a module, modules
+reached through an alias assigned from an import, loaders it does not recognize
+(`importlib.__import__`, `runpy`, `exec`), a loader passed around rather than
+called, subprocesses, or data-file access. The reflection rule matches the
+attributes `__dict__` and `__globals__` only, on chains rooted at an imported
+first-party name: not on a call result, a local alias, or `__closure__`,
+`__code__`, and `__wrapped__`.
+
+The `__all__` contract covers `from` imports and attribute chains on a public
+module, and only the first name after the module: what a caller reaches through an
+exported object is not followed. An exported name must be bound by a top-level
+statement, so a name bound only inside `if`, `try`, or a function fails. Module
+values are caught when imported or assigned from a plain alias; a class, container,
+or function that holds a module is not. Names added through `globals()` or a module
+`__getattr__` are not seen.
+
+Files listed in `unchecked` are not parsed at all. A registered `dynamic_loading`
+module may load anything.
 
 ## Develop
 

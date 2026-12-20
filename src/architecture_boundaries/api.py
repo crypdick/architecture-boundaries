@@ -7,11 +7,11 @@ from dataclasses import replace
 from pathlib import Path
 
 from .baseline import load_baseline, unrecorded_violations
-from .boundaries import collect_dependencies, find_violations
+from .boundaries import collect_dependencies, find_violations, stale_composition_roots
 from .budgets import check_inbound_budgets
 from .cycles import package_cycles, role_cycles
 from .diagnostics import ConfigError, Diagnostic
-from .discovery import discover_modules
+from .discovery import check_unchecked, discover_modules
 from .facades import check_api_widths, check_contracts, check_star_imports, read_facades
 from .imports import scan_imports
 from .ownership import resolve_ownership
@@ -48,16 +48,18 @@ def check_architecture(
         diagnostics.extend(check_import_limits(policy, modules, imports))
         dependencies, unresolved = collect_dependencies(modules, imports, ownership)
         diagnostics.extend(unresolved)
-        if policy.check_package_cycles:
-            diagnostics.extend(package_cycles(policy, dependencies))
+        diagnostics.extend(package_cycles(policy, dependencies))
         diagnostics.extend(unrecorded_violations(find_violations(dependencies, policy), baseline, policy))
         diagnostics.extend(check_inbound_budgets(policy, modules, dependencies, baseline))
         diagnostics.extend(check_star_imports(modules, imports))
         exports, facade_findings = read_facades(modules, ownership)
         diagnostics.extend(facade_findings)
-        diagnostics.extend(check_contracts(policy, modules, ownership, imports, exports))
+        contract_findings, contract_exempt = check_contracts(policy, modules, ownership, imports, exports)
+        diagnostics.extend(contract_findings)
+        diagnostics.extend(stale_composition_roots(policy, imports, dependencies, contract_exempt))
         diagnostics.extend(check_api_widths(policy, modules, exports, baseline))
         diagnostics.extend(check_package_sizes(policy, modules, ownership, baseline))
+    diagnostics.extend(check_unchecked(policy, modules))
     return sorted({_relative_to(root, diagnostic) for diagnostic in diagnostics})
 
 

@@ -43,6 +43,12 @@ def resolve_ownership(policy: Policy, modules: dict[str, SourceModule]) -> tuple
         if name not in modules
     )
     messages.extend(_facade_findings(packages, owners))
+    # A root's imports escape the gates; other packages importing it would carry them out.
+    messages.extend(
+        f"composition root {name!r} is a declared public module; it cannot be both"
+        for name in sorted(policy.composition_roots)
+        if any(name in package.public_modules for package in packages)
+    )
 
     diagnostics = [finding(message) for message in messages]
     diagnostics.extend(
