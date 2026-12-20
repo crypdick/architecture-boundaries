@@ -35,14 +35,14 @@ Add the hook to `prek.toml`, pinned to a release tag:
 ```toml
 [[repos]]
 repo = "https://github.com/crypdick/architecture-boundaries"
-rev = "v5.0.0"
+rev = "v6.0.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
 
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+https://github.com/crypdick/architecture-boundaries@v5.0.0" architecture-boundaries
+uvx --from "git+https://github.com/crypdick/architecture-boundaries@v6.0.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
@@ -88,6 +88,9 @@ These are rules, not options.
   names. The limit is required, and no package gets its own.
 - **Packages stay small.** With `package_max_lines` set, a package may hold at most
   that many code lines. An oversized package gets a recorded ceiling.
+- **Nobody picks a ceiling.** It is the package's line count rounded up to the
+  next multiple of 500. A hand-picked ceiling ends up at the exact count, where a
+  three-line bug fix fails the check.
 - **No star imports.** `from x import *` fails in every scanned module, whatever
   it imports from.
 - **Same-role peers are strangers.** Packages of one role may not import each
@@ -118,7 +121,7 @@ These are rules, not options.
 
 Unknown fields, malformed types, duplicate list entries, and stale declarations fail.
 
-- `version`: integer equal to the checker's major version, `4` for release 4.x.
+- `version`: integer equal to the checker's major version, `6` for release 6.x.
   Any other value fails. Upgrading to a new major means reviewing its release
   notes and setting the number by hand; see [Ratchet](#ratchet).
 - `source_roots`: nonempty array of `{path, module, exclude?}`. Paths are exact
@@ -158,7 +161,7 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
   Overrides need the budget enabled and never relax outbound rules.
 - `api_max_exports`: required positive integer. Limits the length of `__all__` in
   every declared public module.
-- `package_max_lines`: optional positive integer. Limits the code lines in the
+- `package_max_lines`: optional integer, at least 500. Limits the code lines in the
   modules each package owns; a nested package with its own declaration counts
   separately. A code line is any line that is neither blank nor only a comment, so
   docstrings count. Omitting the field disables the budget.
@@ -180,7 +183,7 @@ multiset: repeat a target for repeated occurrences. New targets, growth, and
 stale or reduced entries fail. Changing either role invalidates the entry.
 
 ```toml
-version = 5 # the checker's major version, as in the policy
+version = 6 # the checker's major version, as in the policy
 
 [[violations]]
 importer = "app.adapter.api"
@@ -204,7 +207,7 @@ reason = "Split the scheduling names into their own package."
 
 [[package_lines]]
 package = "app.core"
-lines = 6200
+lines = 6500
 reason = "Extract the scheduler into its own package."
 ```
 
@@ -213,8 +216,12 @@ module. Growth fails; a lower count or a module back under its limit makes the
 entry stale.
 
 A `package_lines` entry is a ceiling, not an exact count, because line counts move
-with every commit. The package may hold up to that many lines; the entry is stale
-only once the package is back under the limit.
+with every commit. Its value is fixed: the package's code lines rounded up to the
+next multiple of 500, so a package of 6,200 lines records 6,500. That leaves room
+for small changes and none for choosing a tighter or looser number. Growth past the
+ceiling fails. A package that shrinks past a multiple of 500 makes the entry stale
+until it is lowered to match, and one back under the limit makes it stale until it
+is removed.
 
 A missing baseline file means zero allowed debt.
 
@@ -238,7 +245,8 @@ after the branch forked. Relative to each commit:
   entry may appear.
 - `package_lines` ceilings may not add up to more than they did. The total is
   held, not each ceiling, so renaming or splitting an oversized package passes:
-  its debt moves with the code.
+  its debt moves with the code. Each part of a split rounds up on its own, so the
+  total may rise by 500 for each entry the baseline gains.
 
 Tightening is free: remove entries, lower counts, lower budgets. An optional budget
 that was unset at the commit may be switched on with the debt it finds. A lowered budget

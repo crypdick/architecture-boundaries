@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import schema
 from .diagnostics import ConfigError, Diagnostic
+from .sizes import CEILING_STEP, ceiling_for
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -241,7 +242,8 @@ def _grown_package_lines(then: _State, now: _State) -> Iterator[str]:
     """Hold the total of all ceilings, not each one.
 
     Renaming or splitting an oversized package stays possible: its debt moves
-    with the code.
+    with the code. Each ceiling is rounded up to a step, so a split may add one
+    step for each entry it adds.
     """
     limits = _tightened_limit(then, now, "package_max_lines")
     if limits is None:
@@ -250,12 +252,13 @@ def _grown_package_lines(then: _State, now: _State) -> Iterator[str]:
     before = _counts(then.baseline, "package_lines", "package", "lines")
     ceilings = _counts(now.baseline, "package_lines", "package", "lines")
     # A lowered limit newly covers packages that were legal before, each no larger than the old limit.
-    newly_covered = sum(
+    newly_covered = [
         ceiling
         for package, ceiling in ceilings.items()
-        if package not in before and limit_after < limit_before and ceiling <= limit_before
-    )
-    allowed = sum(before.values()) + newly_covered
+        if package not in before and limit_after < limit_before and ceiling <= ceiling_for(limit_before)
+    ]
+    added = max(0, len(ceilings) - len(newly_covered) - len(before))
+    allowed = sum(before.values()) + sum(newly_covered) + added * CEILING_STEP
     total = sum(ceilings.values())
     if total > allowed:
         yield (

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import schema
 from .diagnostics import ConfigError
+from .sizes import CEILING_STEP
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -96,6 +97,9 @@ def load_policy(root: Path, path: Path) -> Policy:
     line_limit = raw.get("package_max_lines")
     if line_limit is not None:
         schema.positive_int(line_limit, "package_max_lines")
+        if line_limit < CEILING_STEP:
+            # Below one step, a package just over the limit would get its first ceiling for free.
+            raise ConfigError(f"package_max_lines must be at least {CEILING_STEP}")
     return Policy(
         root=root,
         path=path,

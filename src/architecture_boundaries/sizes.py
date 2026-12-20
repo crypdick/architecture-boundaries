@@ -1,4 +1,9 @@
-"""Cap each package's code lines, with a recorded ceiling for each oversized package."""
+"""Cap each package's code lines, with a recorded ceiling for each oversized package.
+
+The ceiling is not chosen: it is the package's line count rounded up to a multiple
+of ``CEILING_STEP``. A hand-picked ceiling ends up at the exact count, which leaves
+no room for a bug fix; a fixed step leaves some and still follows the package down.
+"""
 
 from __future__ import annotations
 
@@ -14,6 +19,13 @@ if TYPE_CHECKING:
     from .discovery import SourceModule
     from .ownership import Ownership
     from .policy import Policy
+
+CEILING_STEP = 500
+
+
+def ceiling_for(count: int) -> int:
+    """Return the one ceiling a package of ``count`` code lines may record."""
+    return -(-count // CEILING_STEP) * CEILING_STEP
 
 
 def check_package_sizes(
@@ -38,14 +50,21 @@ def check_package_sizes(
 
     for root, count in sorted(over.items()):
         ceiling = baseline.package_lines.get(root)
-        if ceiling is not None and count <= ceiling:
-            continue
-        allowed = f"limit is {limit}" if ceiling is None else f"its recorded ceiling is {ceiling}"
-        message = (
-            f"package {root!r} has {count} code lines; {allowed} -- move a cohesive part into "
-            "its own package behind its own api"
-        )
-        diagnostics.append(Diagnostic(modules[root].path.as_posix(), 0, "architecture-package-size", message))
+        if ceiling is None or count > ceiling:
+            allowed = f"limit is {limit}" if ceiling is None else f"its recorded ceiling is {ceiling}"
+            message = (
+                f"package {root!r} has {count} code lines; {allowed} -- move a cohesive part into "
+                "its own package behind its own api"
+            )
+            diagnostics.append(
+                Diagnostic(modules[root].path.as_posix(), 0, "architecture-package-size", message)
+            )
+        elif ceiling != ceiling_for(count):
+            message = (
+                f"package-lines entry {root!r} is {ceiling} for {count} code lines; set it to "
+                f"{ceiling_for(count)}, the count rounded up to a multiple of {CEILING_STEP}"
+            )
+            diagnostics.append(Diagnostic(baseline_path, 0, "architecture-baseline-stale", message))
     for root in sorted(baseline.package_lines.keys() - over.keys()):
         message = f"package-lines entry {root!r} no longer exceeds the {limit}-line limit; remove it"
         diagnostics.append(Diagnostic(baseline_path, 0, "architecture-baseline-stale", message))

@@ -20,6 +20,11 @@ EXEMPT_IMPORT = "import acme.domain.internal\n"
 PLUGIN_ROLE = '[roles.plugin]\nallowed_dependencies = ["domain"]'
 
 
+def code(lines: int) -> str:
+    """Return module source holding ``lines`` code lines."""
+    return "A = 1\n" * lines
+
+
 def facade(width: int) -> str:
     """Return facade source exporting ``width`` bound names."""
     names = [f"name_{index}" for index in range(width)]
@@ -837,7 +842,7 @@ reason = "Migrate caller with domain facade."
 
     def test_policy_may_not_loosen_past_a_commit(self) -> None:
         self.configure(
-            'composition_roots = ["acme.entry"]\nroot_module_max_inbound_importers = 5\npackage_max_lines = 50'
+            'composition_roots = ["acme.entry"]\nroot_module_max_inbound_importers = 5\npackage_max_lines = 5000'
         )
         self.enable_api_budget(5)
         self.policy += "\n[roles.plugin]\nallowed_dependencies = []\n"
@@ -895,7 +900,7 @@ reason = "Migrate caller with domain facade."
         tight = self.policy
         self.configure(
             'composition_roots = ["acme.entry", "acme.sibling"]\n'
-            "root_module_max_inbound_importers = 5\npackage_max_lines = 50"
+            "root_module_max_inbound_importers = 5\npackage_max_lines = 5000"
         )
         self.enable_api_budget(5)
         self.policy = self.policy.replace('module = "acme"}', 'module = "acme", exclude = ["vendored/**"]}')
@@ -916,7 +921,7 @@ reason = "Migrate caller with domain facade."
         self.write("src/acme/sibling.py", "")
         self.policy = (
             'composition_roots = ["acme.entry"]\nroot_module_max_inbound_importers = 4\n'
-            "package_max_lines = 40\n" + tight.replace("api_max_exports = 50", "api_max_exports = 4")
+            "package_max_lines = 4000\n" + tight.replace("api_max_exports = 50", "api_max_exports = 4")
         )
         self.assert_passes()
 
@@ -1128,66 +1133,102 @@ public_modules = []
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("must be inside the repository", result.stdout)
 
+    def package_lines(self, **ceilings: int) -> None:
+        """Record a ceiling for each named ``acme`` package."""
+        entry = '[[package_lines]]\npackage="acme.{}"\nlines={}\nreason="Split out parsing."\n'
+        entries = "".join(entry.format(*item) for item in ceilings.items())
+        self.write("architecture-baseline.toml", f"{VERSION}\n{entries}")
+
     def test_package_line_budget_counts_code_and_holds_a_ceiling(self) -> None:
-        self.configure("package_max_lines = 3")
-        self.write("src/acme/domain/internal.py", "# comment\n\nA = 1\nB = 2\n")
+        # Every count is one above internal.py: the domain facade holds one code line.
+        self.configure("package_max_lines = 500")
+        self.write("src/acme/domain/internal.py", "# comment\n\n" + code(499))
         self.assert_passes()
-        self.write("src/acme/domain/internal.py", "A = 1\nB = 2\nC = 3\n")
+        self.write("src/acme/domain/internal.py", code(500))
         output = self.assert_rejected("src/acme/domain/__init__.py: architecture-package-size:")
-        self.assertIn("package 'acme.domain' has 4 code lines; limit is 3", output)
-        entry = VERSION + '\n[[package_lines]]\npackage="acme.domain"\nlines=5\nreason="Split out parsing."\n'
-        self.write("architecture-baseline.toml", entry)
+        self.assertIn("package 'acme.domain' has 501 code lines; limit is 500", output)
+        self.package_lines(domain=1000)
         self.assert_passes()
-        self.write("src/acme/domain/internal.py", "A = 1\nB = 2\nC = 3\nD = 4\n")
+        self.write("src/acme/domain/internal.py", code(999))
         self.assert_passes()
-        self.write("src/acme/domain/internal.py", "A = 1\nB = 2\nC = 3\nD = 4\nE = 5\n")
-        self.assert_rejected("has 6 code lines; its recorded ceiling is 5")
+        self.write("src/acme/domain/internal.py", code(1000))
+        self.assert_rejected("has 1001 code lines; its recorded ceiling is 1000")
         self.write("src/acme/domain/internal.py", "")
         self.assertIn("remove it", self.assert_rejected("architecture-baseline-stale"))
-        self.policy = self.policy.replace("package_max_lines = 3\n", "")
+        self.policy = self.policy.replace("package_max_lines = 500\n", "")
         self.assert_rejected("package_lines entries require package_max_lines")
+        self.configure("package_max_lines = 499")
+        self.assert_config_error("package_max_lines must be at least 500")
+
+    def test_package_line_ceiling_is_the_count_rounded_up_to_a_step(self) -> None:
+        self.configure("package_max_lines = 500")
+        self.write("src/acme/domain/internal.py", code(500))
+        # Neither the exact count nor a roomier multiple: one value is valid.
+        for ceiling in (501, 1500):
+            with self.subTest(ceiling=ceiling):
+                self.package_lines(domain=ceiling)
+                output = self.assert_rejected("architecture-baseline.toml: architecture-baseline-stale:")
+                self.assertIn(f"entry 'acme.domain' is {ceiling} for 501 code lines; set it to 1000", output)
+        # A package that shrinks past a step must take its ceiling down with it.
+        self.write("src/acme/domain/internal.py", code(1200))
+        self.package_lines(domain=1500)
+        self.assert_passes()
+        self.write("src/acme/domain/internal.py", code(999))
+        self.assert_rejected("entry 'acme.domain' is 1500 for 1000 code lines; set it to 1000")
 
     def test_package_line_ceilings_only_go_down(self) -> None:
-        self.configure("package_max_lines = 3")
-        entry = VERSION + '\n[[package_lines]]\npackage="acme.domain"\nlines=6\nreason="Split out parsing."\n'
-        self.write("src/acme/domain/internal.py", "A = 1\nB = 2\nC = 3\n")
-        self.write("architecture-baseline.toml", entry)
+        self.configure("package_max_lines = 1000")
+        self.write("src/acme/domain/internal.py", code(1000))
+        self.package_lines(domain=1500)
         self.assert_passes()
         self.commit()
         self.assert_passes()
-        self.write("architecture-baseline.toml", entry.replace("lines=6", "lines=5"))
-        self.assert_passes()
-        self.write("architecture-baseline.toml", entry.replace("lines=6", "lines=7"))
+        self.write("src/acme/domain/internal.py", code(1500))
+        self.package_lines(domain=2000)
         output = self.assert_rejected("architecture-baseline.toml: architecture-ratchet:")
-        self.assertIn("package-line ceilings total 7, above the 6 allowed by HEAD", output)
-        self.write("architecture-baseline.toml", entry)
+        self.assertIn("package-line ceilings total 2000, above the 1500 allowed by HEAD", output)
+        self.write("src/acme/domain/internal.py", code(1000))
+        self.package_lines(domain=1500)
         for loosened, finding in (
-            ("package_max_lines = 4", "package_max_lines was 3 at HEAD and rose to 4"),
-            ("", "package_max_lines was 3 at HEAD and is now unset"),
+            ("package_max_lines = 1001", "package_max_lines was 1000 at HEAD and rose to 1001"),
+            ("", "package_max_lines was 1000 at HEAD and is now unset"),
         ):
             with self.subTest(loosened=loosened):
                 committed = self.policy
-                self.policy = self.policy.replace("package_max_lines = 3", loosened)
+                self.policy = self.policy.replace("package_max_lines = 1000", loosened)
                 self.assert_rejected(f"architecture.toml: architecture-ratchet: {finding}")
                 self.policy = committed
         # A second package cannot buy its way past a limit that was already in force.
-        self.write("src/acme/adapter/internal.py", "A = 1\nB = 2\nC = 3\n")
-        second = '[[package_lines]]\npackage="acme.adapter"\nlines=9\nreason="Later."\n'
-        self.write("architecture-baseline.toml", entry + second)
-        self.assert_rejected("package-line ceilings total 15, above the 6 allowed by HEAD")
-        # Moving code moves its debt: the total did not rise, so a rename or split passes.
+        self.write("src/acme/adapter/internal.py", code(1000))
+        self.package_lines(domain=1500, adapter=1500)
+        self.assert_rejected("package-line ceilings total 3000, above the 2000 allowed by HEAD")
+        # Moving code moves its debt: the total did not rise, so a rename passes.
         self.write("src/acme/domain/internal.py", "")
-        self.write("architecture-baseline.toml", entry.replace("acme.domain", "acme.adapter"))
+        self.package_lines(adapter=1500)
         self.assert_passes()
         # A lowered limit may bring in packages that were legal before, at no more than the old limit.
-        self.policy = self.policy.replace("package_max_lines = 3", "package_max_lines = 2")
-        self.write("src/acme/entry.py", "A = 1\nB = 2\nC = 3\n")
-        moved = entry.replace("acme.domain", "acme.adapter")
-        newly = '[[package_lines]]\npackage="acme.entry"\nlines={}\nreason="Newly covered."\n'
-        self.write("architecture-baseline.toml", moved + newly.format(9))
-        self.assert_rejected("package-line ceilings total 15, above the 6 allowed by HEAD")
-        self.write("architecture-baseline.toml", moved + newly.format(3))
+        self.policy = self.policy.replace("package_max_lines = 1000", "package_max_lines = 500")
+        self.write("src/acme/entry.py", code(1200))
+        self.package_lines(adapter=1500, entry=1500)
+        self.assert_rejected("package-line ceilings total 3000, above the 2000 allowed by HEAD")
+        self.write("src/acme/entry.py", code(600))
+        self.package_lines(adapter=1500, entry=1000)
         self.assert_passes()
+
+    def test_split_may_round_each_new_ceiling_up_one_step(self) -> None:
+        self.configure("package_max_lines = 500")
+        self.write("src/acme/domain/internal.py", code(1099))
+        self.package_lines(domain=1500)
+        self.commit()
+        self.assert_passes()
+        # Two halves of 550 lines each round up to 1000: one step more than the whole did.
+        self.write("src/acme/domain/internal.py", code(549))
+        self.write("src/acme/adapter/internal.py", code(549))
+        self.package_lines(domain=1000, adapter=1000)
+        self.assert_passes()
+        self.write("src/acme/entry.py", code(501))
+        self.package_lines(domain=1000, adapter=1000, entry=1000)
+        self.assert_rejected("package-line ceilings total 3000, above the 2500 allowed by HEAD")
 
     def test_api_budget_counts_declared_exports(self) -> None:
         self.enable_api_budget(2)
