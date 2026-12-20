@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from importlib import metadata
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+# Both files must name the installed tool's major version, whatever the release under test is.
+MAJOR = int(metadata.version("architecture-boundaries").split(".")[0])
+VERSION = f"version = {MAJOR}"
 
 
 class ArchitectureTests(unittest.TestCase):
@@ -19,7 +24,8 @@ class ArchitectureTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.git_env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         subprocess.run(  # noqa: S603 -- isolated fixture repository
-            ["git", "init", "--quiet", str(self.root)],  # noqa: S607 -- Git is required on PATH
+            # The ratchet's default base is main, whatever branch name this machine's Git prefers.
+            ["git", "init", "--quiet", "--initial-branch=main", str(self.root)],  # noqa: S607 -- Git is required on PATH
             check=True,
             capture_output=True,
             env=self.git_env,
@@ -36,7 +42,9 @@ class ArchitectureTests(unittest.TestCase):
             "adapter/internal",
         ):
             self.write(f"src/acme/{filename}.py", "")
-        self.policy = """version = 2
+        self.policy = (
+            VERSION
+            + """
 source_roots = [{path = "src/acme", module = "acme"}]
 [roles.domain]
 allowed_dependencies = []
@@ -69,6 +77,7 @@ root = "acme.adapter"
 role = "adapter"
 public_modules = ["acme.adapter.api"]
 """
+        )
 
     def write(self, filename: str, source: str) -> None:
         # Every facade must declare __all__; fixtures about other rules export the one name they share.
@@ -78,18 +87,25 @@ public_modules = ["acme.adapter.api"]
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding="utf-8")
 
-    def run_check(self) -> subprocess.CompletedProcess[str]:
-        self.write("architecture.toml", self.policy)
+    def configure(self, settings: str) -> None:
+        """Add top-level policy settings, which TOML requires ahead of the first table."""
+        self.policy = f"{settings}\n{self.policy}"
+
+    def cli(self, root: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(  # noqa: S603 -- installed CLI against an isolated fixture repository
-            [sys.executable, "-m", "architecture_boundaries", "--root", str(self.root)],
-            cwd=self.root,
+            [sys.executable, "-m", "architecture_boundaries", "--root", str(root), *arguments],
+            cwd=root,
             capture_output=True,
             text=True,
             check=False,
         )
 
-    def assert_passes(self) -> None:
-        result = self.run_check()
+    def run_check(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        self.write("architecture.toml", self.policy)
+        return self.cli(self.root, *arguments)
+
+    def assert_passes(self, *arguments: str) -> None:
+        result = self.run_check(*arguments)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def assert_rejected(self, *codes: str) -> str:
@@ -100,8 +116,8 @@ public_modules = ["acme.adapter.api"]
             self.assertIn(code, result.stdout)
         return result.stdout
 
-    def assert_config_error(self, fragment: str) -> None:
-        result = self.run_check()
+    def assert_config_error(self, fragment: str, *arguments: str) -> None:
+        result = self.run_check(*arguments)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("architecture configuration error", result.stdout)
         self.assertIn(fragment, result.stdout)
@@ -163,7 +179,9 @@ public_modules = ["acme.adapter.api"]
                 self.assert_passes()
 
     def test_attribute_access_is_baselined_apart_from_the_import_it_repeats(self) -> None:
-        baseline = """version = 2
+        baseline = (
+            VERSION
+            + """
 [[violations]]
 importer = "acme.adapter.api"
 importer_role = "adapter"
@@ -174,6 +192,7 @@ count = 1
 imports = ["acme.domain.internal"]
 reason = "Migrate caller with domain facade."
 """
+        )
         self.write("architecture-baseline.toml", baseline)
         # Uses of an imported module add nothing to the one recorded import.
         imported = "import acme.domain.internal\nacme.domain.internal.A\nacme.domain.internal.B\n"
@@ -193,7 +212,7 @@ reason = "Migrate caller with domain facade."
         self.assert_rejected("architecture-visibility", "'acme.domain'")
 
     def test_literal_loaders_share_dependency_and_permission_checks(self) -> None:
-        self.policy = self.policy.replace("version = 2", "version = 2\nstdlib_only = true")
+        self.configure("stdlib_only = true")
         for source in (
             'import importlib\nimportlib.import_module(name="acme.adapter.internal")\n',
             'from importlib import import_module as load\nload(name="acme.adapter.internal")\n',
@@ -213,7 +232,7 @@ reason = "Migrate caller with domain facade."
                 self.policy = original
 
     def test_standalone_diagnostics_keep_location_and_code(self) -> None:
-        self.policy = self.policy.replace("version = 2", "version = 2\nstdlib_only = true")
+        self.configure("stdlib_only = true")
         self.write("src/acme/domain/api.py", "import ast\nimport requests\n")
         output = self.assert_rejected("src/acme/domain/api.py:2: architecture-script:")
         self.assertNotIn(str(self.root), output)
@@ -222,7 +241,7 @@ reason = "Migrate caller with domain facade."
         self.assertEqual(output.count("architecture-parse"), 1)
 
     def test_composition_exception_is_exact_and_stale_checked(self) -> None:
-        self.policy = self.policy.replace("version = 2", 'version = 2\ncomposition_roots = ["acme.entry"]')
+        self.configure('composition_roots = ["acme.entry"]')
         self.write("src/acme/entry.py", "import acme.adapter.internal\n")
         self.assert_passes()
         self.write("src/acme/sibling.py", "import acme.adapter.internal\n")
@@ -242,9 +261,14 @@ reason = "Migrate caller with domain facade."
     def test_invalid_policy_fails_closed(self) -> None:
         valid = self.policy
         for policy, fragment in (
-            (valid.replace("version = 2", "version = true"), "version must be integer 2"),
-            (valid.replace("version = 2", "version = 2.0"), "version must be integer 2"),
-            (valid.replace("version = 2", "version = 2\nunknown = true"), "unknown field(s): unknown"),
+            (valid.replace(VERSION, "version = true"), f"policy version must be integer {MAJOR}"),
+            (valid.replace(VERSION, f"{VERSION}.0"), f"policy version must be integer {MAJOR}"),
+            (valid.replace(VERSION, f"version = {MAJOR - 1}"), "review the release notes, then set it"),
+            (
+                valid.replace(VERSION, f"version = {MAJOR + 1}"),
+                "the major version of architecture-boundaries",
+            ),
+            ("unknown = true\n" + valid, "unknown field(s): unknown"),
             (valid.replace('module = "acme"', 'module = "acme.*"'), "source_roots[0].module"),
             (valid.replace('path = "src/acme"', 'path = "../outside"'), "source_roots[0].path"),
             (valid.replace('path = "src/acme"', 'path = "absent"'), "source root is not a directory"),
@@ -328,13 +352,15 @@ reason = "Migrate caller with domain facade."
         self.write("src/acme/domain/api.py", "import acme.adapter.api\n")
         self.write("src/acme/adapter/api.py", "import acme.domain.api\n")
         self.assert_passes()
-        self.policy = self.policy.replace("version = 2", "version = 2\ncheck_package_cycles = true")
+        self.configure("check_package_cycles = true")
         self.assert_rejected("architecture-package-cycle")
 
     def test_baseline_is_exact_reviewed_and_shrinks(self) -> None:
         source = "import acme.domain.internal\n"
         self.write("src/acme/adapter/api.py", source)
-        baseline = """version = 2
+        baseline = (
+            VERSION
+            + """
 [[violations]]
 importer = "acme.adapter.api"
 importer_role = "adapter"
@@ -345,6 +371,7 @@ count = 1
 imports = ["acme.domain.internal"]
 reason = "Migrate caller with domain facade."
 """
+        )
         self.write("architecture-baseline.toml", baseline)
         self.assert_passes()
         self.write("src/acme/adapter/api.py", source * 2)
@@ -368,9 +395,7 @@ reason = "Migrate caller with domain facade."
             self.assert_rejected("architecture")
 
     def test_standalone_and_stdlib_constraints_with_exact_loader_exception(self) -> None:
-        self.policy = self.policy.replace(
-            "version = 2", 'version = 2\nstdlib_only = true\nstandalone_modules = ["acme.entry"]'
-        )
+        self.configure('stdlib_only = true\nstandalone_modules = ["acme.entry"]')
         for source, code in (
             ("import requests\n", "architecture-script"),
             ("import acme.domain.api\n", "architecture-script"),
@@ -400,7 +425,7 @@ reason = "Migrate caller with domain facade."
         self.assert_rejected("unclassified")
 
     def test_nested_module_cannot_disguise_external_import_as_first_party(self) -> None:
-        self.policy = self.policy.replace("version = 2", "version = 2\nstdlib_only = true")
+        self.configure("stdlib_only = true")
         self.write("src/acme/domain/requests.py", "")
         self.write("src/acme/adapter/api.py", "import requests\n")
         self.assert_rejected("architecture-script")
@@ -441,7 +466,7 @@ reason = "Migrate caller with domain facade."
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_root_budget_counts_modules_not_statements_and_ratchets(self) -> None:
-        self.policy = self.policy.replace("version = 2", "version = 2\nroot_module_max_inbound_importers = 1")
+        self.configure("root_module_max_inbound_importers = 1")
         self.policy += '\n[[packages]]\nname="shared"\nroot="acme.shared"\nrole="domain"\npublic_modules=["acme.shared"]\n'
         self.write("src/acme/shared.py", "")
         self.write("src/acme/entry.py", "import acme.shared\nimport acme.shared\n")
@@ -450,18 +475,19 @@ reason = "Migrate caller with domain facade."
         self.assert_rejected("architecture-root-module-inbound-importers")
         self.write(
             "architecture-baseline.toml",
-            'version=2\n[[root_module_inbound_imports]]\npath="src/acme/shared.py"\ncount=2\nreason="Move consumers inward."\n',
+            VERSION
+            + '\n[[root_module_inbound_imports]]\npath="src/acme/shared.py"\ncount=2\nreason="Move consumers inward."\n',
         )
         self.assert_passes()
         self.write("src/acme/sibling.py", "")
         self.assert_rejected("architecture-baseline-stale")
-        self.write("architecture-baseline.toml", "version=2\n")
+        self.write("architecture-baseline.toml", VERSION + "\n")
         self.policy += '\n[file_overrides."src/acme/shared.py"]\nallow_unbounded_inbound_imports=true\nreason="Universal identifiers."\n'
         self.write("src/acme/shared.py", "import acme.domain.internal\n")
         self.assert_rejected("architecture-visibility")
 
     def enable_api_budget(self, limit: int) -> None:
-        self.policy = self.policy.replace("version = 2", f"version = 2\napi_max_exports = {limit}")
+        self.configure(f"api_max_exports = {limit}")
 
     def test_star_imports_are_rejected_everywhere(self) -> None:
         for filename, source in (
@@ -546,35 +572,303 @@ reason = "Migrate caller with domain facade."
         # The owning package and composition roots are not bound by the contract.
         self.write("src/acme/domain/internal.py", "from .api import Hidden\n")
         self.assert_passes()
-        self.policy = self.policy.replace("version = 2", 'version = 2\ncomposition_roots = ["acme.entry"]')
+        self.configure('composition_roots = ["acme.entry"]')
         self.write("src/acme/entry.py", "from acme.domain.api import Hidden\n")
         self.assert_passes()
 
+    def git(self, *arguments: str) -> None:
+        subprocess.run(  # noqa: S603 -- fixed commands in temporary repository
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *arguments],  # noqa: S607 -- Git is required on PATH
+            cwd=self.root,
+            capture_output=True,
+            check=True,
+            env=self.git_env,
+        )
+
     def commit(self) -> None:
         self.write("architecture.toml", self.policy)
-        for command in (
-            ["git", "add", "--all"],
-            [
-                "git",
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "-qm",
-                "x",
-            ],
+        self.git("add", "--all")
+        self.git("commit", "--quiet", "--allow-empty", "-m", "x")
+
+    def assert_ratchet(self, filename: str, fragment: str) -> None:
+        output = self.assert_rejected(f"{filename}: architecture-ratchet: {fragment}")
+        self.assertIn("only a human committing with --no-verify may loosen it", output)
+
+    def test_policy_may_not_loosen_past_a_commit(self) -> None:
+        self.configure(
+            'composition_roots = ["acme.entry"]\nroot_module_max_inbound_importers = 5\n'
+            "api_max_exports = 5\npackage_max_lines = 50"
+        )
+        self.commit()
+        self.assert_passes()
+        committed = self.policy
+        root = 'module = "acme"}'
+        override = (
+            '\n[file_overrides."src/acme/sibling.py"]\nallow_unbounded_inbound_imports=true\nreason="x"\n'
+        )
+        for loosened, finding in (
+            (
+                committed.replace('["acme.entry"]', '["acme.entry", "acme.sibling"]'),
+                "composition_roots gained 'acme.sibling', which it did not hold at HEAD",
+            ),
+            (committed + override, "file_overrides gained 'src/acme/sibling.py'"),
+            (
+                committed + '\n[dynamic_loading]\n"acme.sibling" = "x"\n',
+                "dynamic_loading gained 'acme.sibling'",
+            ),
+            (
+                committed.replace(root, 'module = "acme", exclude = ["adapter/internal.py"]}'),
+                "source_roots exclude gained 'src/acme/adapter/internal.py'",
+            ),
+            (
+                committed.replace("allowed_dependencies = []", 'allowed_dependencies = ["domain"]'),
+                "roles.domain.allowed_dependencies gained 'domain'",
+            ),
+            (
+                committed.replace("importers = 5", "importers = 6"),
+                "root_module_max_inbound_importers was 5 at HEAD and rose to 6",
+            ),
+            (
+                committed.replace("root_module_max_inbound_importers = 5\n", ""),
+                "root_module_max_inbound_importers was 5 at HEAD and is now unset",
+            ),
+            (
+                committed.replace("api_max_exports = 5", "api_max_exports = 6"),
+                "api_max_exports was 5 at HEAD and rose to 6",
+            ),
+            (
+                committed.replace("api_max_exports = 5\n", ""),
+                "api_max_exports was 5 at HEAD and is now unset",
+            ),
         ):
-            subprocess.run(command, cwd=self.root, capture_output=True, check=True, env=self.git_env)  # noqa: S603 -- fixed commands in temporary repository
+            with self.subTest(finding=finding):
+                self.policy = loosened
+                self.assert_ratchet("architecture.toml", finding)
+        # A role that did not exist at the commit has no earlier dependencies to exceed.
+        self.policy = committed + '\n[roles.plugin]\nallowed_dependencies = ["domain"]\n'
+        self.assert_passes()
+
+    def test_policy_may_always_tighten(self) -> None:
+        self.configure(
+            'composition_roots = ["acme.entry", "acme.sibling"]\nstdlib_only = true\n'
+            "root_module_max_inbound_importers = 5\napi_max_exports = 5\npackage_max_lines = 50"
+        )
+        self.policy = self.policy.replace('module = "acme"}', 'module = "acme", exclude = ["absent.py"]}')
+        self.policy = self.policy.replace('["domain"]', '["domain", "adapter"]')
+        self.policy += (
+            '\n[file_overrides."src/acme/sibling.py"]\nallow_unbounded_inbound_imports=true\nreason="x"\n'
+            '\n[dynamic_loading]\n"acme.entry" = "x"\n'
+        )
+        self.write("src/acme/entry.py", '__import__("json")\n')
+        self.commit()
+        self.assert_passes()
+        self.write("src/acme/entry.py", "")
+        self.policy = (
+            self.policy[: self.policy.index("\n[file_overrides")]
+            .replace('["acme.entry", "acme.sibling"]', '["acme.entry"]')
+            .replace(', exclude = ["absent.py"]', "")
+            .replace('["domain", "adapter"]', '["domain"]')
+            .replace("importers = 5", "importers = 4")
+            .replace("api_max_exports = 5", "api_max_exports = 4")
+            .replace("package_max_lines = 50", "package_max_lines = 40")
+        )
+        self.assert_passes()
+
+    def test_violation_debt_may_not_grow_past_a_commit(self) -> None:
+        entry = """
+[[violations]]
+importer = "acme.adapter.api"
+importer_role = "adapter"
+target_role = "domain"
+rule = "visibility"
+kind = "runtime-import"
+count = 1
+imports = ["acme.domain.internal"]
+reason = "Migrate caller with domain facade."
+"""
+        source = "import acme.domain.internal\n"
+        self.write("src/acme/adapter/api.py", source * 2)
+        doubled = entry.replace("count = 1", "count = 2").replace(
+            '["acme.domain.internal"]', '["acme.domain.internal", "acme.domain.internal"]'
+        )
+        self.write("architecture-baseline.toml", VERSION + doubled)
+        self.commit()
+        self.assert_passes()
+        # Paying debt down is free.
+        self.write("src/acme/adapter/api.py", source)
+        self.write("architecture-baseline.toml", VERSION + entry)
+        self.assert_passes()
+        self.commit()
+        # Recording the import again is growth, though the first commit once held as much.
+        self.write("src/acme/adapter/api.py", source * 2)
+        self.write("architecture-baseline.toml", VERSION + doubled)
+        self.assert_ratchet(
+            "architecture-baseline.toml",
+            "violations entry ('acme.adapter.api', 'adapter', 'domain', 'visibility', 'runtime-import') "
+            "recorded 1 import(s) at HEAD and now records 2, gaining acme.domain.internal",
+        )
+        self.write("src/acme/adapter/api.py", source)
+        self.write("src/acme/adapter/internal.py", source)
+        self.write(
+            "architecture-baseline.toml",
+            VERSION + entry + entry.replace("acme.adapter.api", "acme.adapter.internal"),
+        )
+        self.assert_ratchet(
+            "architecture-baseline.toml",
+            "violations entry ('acme.adapter.internal', 'adapter', 'domain', 'visibility', 'runtime-import') "
+            "is new since HEAD, with 1 import(s)",
+        )
+
+    def test_budget_debt_may_not_grow_past_a_commit(self) -> None:
+        exports = '[[api_exports]]\nmodule="acme.{}.api"\ncount={}\nreason="Split the facade."\n'
+        importers = (
+            '[[root_module_inbound_imports]]\npath="src/acme/shared.py"\ncount={}\nreason="Move inward."\n'
+        )
+        self.policy += '\n[[packages]]\nname="shared"\nroot="acme.shared"\nrole="domain"\npublic_modules=["acme.shared"]\n'
+        self.write("src/acme/shared.py", "")
+        for filename in ("entry", "sibling"):
+            self.write(f"src/acme/{filename}.py", "import acme.shared\n")
+        self.write("src/acme/domain/api.py", "__all__ = ['a', 'b', 'c']\n")
+        self.commit()
+        # A budget switched on after the commit records the debt it finds: tightening is free.
+        self.configure("api_max_exports = 2\nroot_module_max_inbound_importers = 1")
+        baseline = VERSION + "\n" + exports.format("domain", 3) + importers.format(2)
+        self.write("architecture-baseline.toml", baseline)
+        self.assert_passes()
+        self.commit()
+
+        self.write("src/acme/domain/api.py", "__all__ = ['a', 'b', 'c', 'd']\n")
+        self.write("architecture-baseline.toml", baseline.replace("count=3", "count=4"))
+        self.assert_ratchet(
+            "architecture-baseline.toml", "api_exports entry 'acme.domain.api' was 3 at HEAD and rose to 4"
+        )
+        self.write("src/acme/domain/api.py", "__all__ = ['a', 'b', 'c']\n")
+        self.write("src/acme/adapter/internal.py", "import acme.shared\n")
+        self.write("architecture-baseline.toml", baseline.replace("count=2", "count=3"))
+        self.assert_ratchet(
+            "architecture-baseline.toml",
+            "root_module_inbound_imports entry 'src/acme/shared.py' was 2 at HEAD and rose to 3",
+        )
+        self.write("src/acme/adapter/internal.py", "")
+        # A second facade cannot buy its way past a limit that was already in force.
+        self.write("src/acme/adapter/api.py", "__all__ = ['a', 'b', 'c']\n")
+        self.write("architecture-baseline.toml", baseline + exports.format("adapter", 3))
+        self.assert_ratchet(
+            "architecture-baseline.toml",
+            "api_exports entry 'acme.adapter.api' is new since HEAD, with count 3",
+        )
+        # A lowered limit may record what was legal under the old one, and nothing wider.
+        self.write("src/acme/adapter/api.py", "__all__ = ['a', 'b']\n")
+        self.policy = self.policy.replace("api_max_exports = 2", "api_max_exports = 1")
+        self.write("architecture-baseline.toml", baseline + exports.format("adapter", 2))
+        self.assert_passes()
+        self.write("src/acme/adapter/api.py", "__all__ = ['a', 'b', 'c']\n")
+        self.write("architecture-baseline.toml", baseline + exports.format("adapter", 3))
+        self.assert_ratchet("architecture-baseline.toml", "api_exports entry 'acme.adapter.api' is new")
+        # Shrinking and removing entries is free.
+        self.write("src/acme/adapter/api.py", "__all__ = ['a']\n")
+        self.write("src/acme/domain/api.py", "__all__ = ['a', 'b']\n")
+        self.write("src/acme/sibling.py", "")
+        self.write("architecture-baseline.toml", VERSION + "\n" + exports.format("domain", 2))
+        self.assert_passes()
+
+    def test_adopting_the_tool_or_a_new_major_may_record_debt(self) -> None:
+        entry = '\n[[api_exports]]\nmodule="acme.domain.api"\ncount=3\nreason="Split the facade."\n'
+        self.write("src/acme/domain/api.py", "__all__ = ['a', 'b', 'c']\n")
+        adopted = f'api_max_exports = 1\ncomposition_roots = ["acme.entry"]\n{self.policy}'
+        # No commit holds the policy, then one holds it under another major version.
+        for committed in (None, adopted.replace(VERSION, f"version = {MAJOR - 1}")):
+            with self.subTest(committed=committed):
+                self.git("add", "src")
+                if committed is not None:
+                    self.write("architecture.toml", committed)
+                    self.git("add", "architecture.toml")
+                self.git("commit", "--quiet", "--allow-empty", "-m", "x")
+                self.policy = adopted
+                self.write("architecture-baseline.toml", VERSION + entry)
+                self.assert_passes()
+                (self.root / "architecture-baseline.toml").unlink()
+        # Once committed under this version, the same policy binds.
+        self.commit()
+        self.write("architecture-baseline.toml", VERSION + entry)
+        self.assert_ratchet("architecture-baseline.toml", "api_exports entry 'acme.domain.api' is new")
+
+    def test_history_without_a_usable_base_fails_closed(self) -> None:
+        self.commit()
+        self.git("branch", "--move", "trunk")
+        self.assert_config_error("cannot find base ref origin/main or main")
+        self.assert_config_error("pass --base REF", "--base", "absent")
+        self.assert_config_error("cannot find base ref -n", "--base=-n")
+        self.assert_passes("--base", "trunk")
+        self.git("checkout", "--quiet", "-b", "feature")
+        self.commit()
+        self.commit()
+        # A shallow clone holds both refs but not the history that joins them.
+        clone = self.root.with_name(f"{self.root.name}-shallow")
+        self.addCleanup(shutil.rmtree, clone, ignore_errors=True)
+        self.git("clone", "--quiet", "--depth=1", "--no-single-branch", self.root.as_uri(), str(clone))
+        result = self.cli(clone, "--base", "origin/trunk")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("share no commit in this clone; fetch full history", result.stdout)
+
+    def test_branch_answers_to_its_fork_point_not_the_base_tip(self) -> None:
+        loose = self.policy
+        self.configure('composition_roots = ["acme.entry", "acme.sibling"]')
+        forked = self.policy
+        self.commit()
+        self.git("checkout", "--quiet", "-b", "feature")
+        self.commit()
+        self.git("checkout", "--quiet", "main")
+        self.policy = f'composition_roots = ["acme.entry"]\n{loose}'
+        self.commit()
+        # main tightened after the fork; the branch never loosened anything.
+        self.git("checkout", "--quiet", "feature")
+        self.policy = forked
+        self.assert_passes()
+        # A loosening already committed on the branch is still caught at the fork point.
+        self.policy = forked.replace('"acme.sibling"]', '"acme.sibling", "acme.adapter.internal"]')
+        self.commit()
+        output = self.assert_rejected("architecture.toml: architecture-ratchet:")
+        self.assertIn("did not hold at the merge-base with main", output)
+        self.assertNotIn("did not hold at HEAD", output)
+
+    def test_ratchet_reads_history_for_a_root_below_the_repository_top(self) -> None:
+        self.policy = f"""{VERSION}
+api_max_exports = 5
+source_roots = [{{path = "src", module = ""}}]
+[roles.core]
+allowed_dependencies = []
+[[packages]]
+name = "pkg"
+root = "pkg"
+role = "core"
+public_modules = []
+"""
+        nested = self.root / "nested"
+        self.write("nested/src/pkg/__init__.py", "")
+        self.write("nested/architecture.toml", self.policy)
+        self.git("add", "--all")
+        self.git("commit", "--quiet", "-m", "x")
+        result = self.cli(nested)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.write("nested/architecture.toml", self.policy.replace("exports = 5", "exports = 6"))
+        result = self.cli(nested)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("architecture.toml: architecture-ratchet: api_max_exports was 5 at HEAD", result.stdout)
+        self.write("outside.toml", self.policy)
+        for outside in (("--policy", "../outside.toml"), ("--baseline", "../absent.toml")):
+            result = self.cli(nested, *outside)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("must be inside the repository", result.stdout)
 
     def test_package_line_budget_counts_code_and_holds_a_ceiling(self) -> None:
-        self.policy = self.policy.replace("version = 2", "version = 2\npackage_max_lines = 3")
+        self.configure("package_max_lines = 3")
         self.write("src/acme/domain/internal.py", "# comment\n\nA = 1\nB = 2\n")
         self.assert_passes()
         self.write("src/acme/domain/internal.py", "A = 1\nB = 2\nC = 3\n")
         output = self.assert_rejected("src/acme/domain/__init__.py: architecture-package-size:")
         self.assertIn("package 'acme.domain' has 4 code lines; limit is 3", output)
-        entry = 'version=2\n[[package_lines]]\npackage="acme.domain"\nlines=5\nreason="Split out parsing."\n'
+        entry = VERSION + '\n[[package_lines]]\npackage="acme.domain"\nlines=5\nreason="Split out parsing."\n'
         self.write("architecture-baseline.toml", entry)
         self.assert_passes()
         self.write("src/acme/domain/internal.py", "A = 1\nB = 2\nC = 3\nD = 4\n")
@@ -587,8 +881,8 @@ reason = "Migrate caller with domain facade."
         self.assert_rejected("package_lines entries require package_max_lines")
 
     def test_package_line_ceilings_only_go_down(self) -> None:
-        self.policy = self.policy.replace("version = 2", "version = 2\npackage_max_lines = 3")
-        entry = 'version=2\n[[package_lines]]\npackage="acme.domain"\nlines=6\nreason="Split out parsing."\n'
+        self.configure("package_max_lines = 3")
+        entry = VERSION + '\n[[package_lines]]\npackage="acme.domain"\nlines=6\nreason="Split out parsing."\n'
         self.write("src/acme/domain/internal.py", "A = 1\nB = 2\nC = 3\n")
         self.write("architecture-baseline.toml", entry)
         self.assert_passes()
@@ -605,11 +899,10 @@ reason = "Migrate caller with domain facade."
             ("", "package_max_lines was 3 at HEAD and is now unset"),
         ):
             with self.subTest(loosened=loosened):
+                committed = self.policy
                 self.policy = self.policy.replace("package_max_lines = 3", loosened)
                 self.assert_rejected(f"architecture.toml: architecture-ratchet: {finding}")
-                self.policy = self.policy.replace(
-                    "version = 2\n" + loosened, "version = 2\npackage_max_lines = 3"
-                )
+                self.policy = committed
         # A second package cannot buy its way past a limit that was already in force.
         self.write("src/acme/adapter/internal.py", "A = 1\nB = 2\nC = 3\n")
         second = '[[package_lines]]\npackage="acme.adapter"\nlines=9\nreason="Later."\n'
@@ -640,7 +933,7 @@ reason = "Migrate caller with domain facade."
 
     def test_api_budget_baseline_ratchets(self) -> None:
         self.enable_api_budget(1)
-        entry = 'version=2\n[[api_exports]]\nmodule="acme.domain.api"\ncount=3\nreason="Split the facade."\n'
+        entry = VERSION + '\n[[api_exports]]\nmodule="acme.domain.api"\ncount=3\nreason="Split the facade."\n'
         self.write("src/acme/domain/api.py", "__all__ = ['a', 'b', 'c']\n")
         self.assert_rejected("architecture-api-width")
         self.write("architecture-baseline.toml", entry)
@@ -663,17 +956,17 @@ reason = "Migrate caller with domain facade."
 
     def test_api_budget_configuration_fails_closed(self) -> None:
         entry = '[[api_exports]]\nmodule="acme.domain.api"\ncount=3\nreason="Split the facade."\n'
-        self.write("architecture-baseline.toml", "version=2\n" + entry)
+        self.write("architecture-baseline.toml", VERSION + "\n" + entry)
         self.assert_rejected(
             "architecture-baseline.toml: architecture-policy: api_exports entries require api_max_exports"
         )
         self.enable_api_budget(1)
         for baseline, fragment in (
-            ("version=2\n" + entry * 2, "duplicate api-export entry 'acme.domain.api'"),
-            ("version=2\n" + entry.replace("count=3", "count=0"), "api_exports[0].count"),
-            ("version=2\n" + entry.replace("Split the facade.", ""), "api_exports[0].reason"),
-            ("version=2\n" + entry.replace("acme.domain.api", "src/api.py"), "api_exports[0].module"),
-            ("version=2\n" + entry + "path='src'\n", "api_exports[0] has unknown field(s): path"),
+            (VERSION + "\n" + entry * 2, "duplicate api-export entry 'acme.domain.api'"),
+            (VERSION + "\n" + entry.replace("count=3", "count=0"), "api_exports[0].count"),
+            (VERSION + "\n" + entry.replace("Split the facade.", ""), "api_exports[0].reason"),
+            (VERSION + "\n" + entry.replace("acme.domain.api", "src/api.py"), "api_exports[0].module"),
+            (VERSION + "\n" + entry + "path='src'\n", "api_exports[0] has unknown field(s): path"),
         ):
             with self.subTest(fragment=fragment):
                 self.write("architecture-baseline.toml", baseline)

@@ -16,17 +16,23 @@ from .facades import check_api_widths, check_contracts, check_star_imports, read
 from .imports import scan_imports
 from .ownership import resolve_ownership
 from .policy import load_policy
+from .ratchet import check_ratchet
 from .sizes import check_package_sizes
 from .standalone import check_import_limits
 
 __all__ = ["ConfigError", "Diagnostic", "check_architecture", "main"]
 
 
-def check_architecture(root: Path, policy_path: Path, baseline_path: Path) -> list[Diagnostic]:
+def check_architecture(
+    root: Path, policy_path: Path, baseline_path: Path, base: str | None = None
+) -> list[Diagnostic]:
     """Return every finding for the repository at ``root``, sorted, with repository-relative paths.
 
+    ``base`` is the Git ref the checkout will land on; ``None`` means ``origin/main``, else ``main``.
+
     Raises:
-        ConfigError: The policy or baseline is malformed, or the sources cannot be listed.
+        ConfigError: The policy or baseline is malformed, the sources cannot be listed,
+            or Git history cannot supply the commits the ratchet compares against.
         OSError: A required file cannot be read.
     """
     root = root.resolve()
@@ -38,6 +44,7 @@ def check_architecture(root: Path, policy_path: Path, baseline_path: Path) -> li
     if not diagnostics:
         baseline = load_baseline(baseline_path)
         imports, diagnostics = scan_imports(modules)
+        diagnostics.extend(check_ratchet(root, policy_path, baseline_path, base))
         diagnostics.extend(check_import_limits(policy, modules, imports))
         dependencies, unresolved = collect_dependencies(modules, imports, ownership)
         diagnostics.extend(unresolved)
@@ -70,10 +77,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--baseline", default="architecture-baseline.toml", help="baseline path, relative to --root"
     )
+    parser.add_argument(
+        "--base",
+        metavar="REF",
+        help="Git ref this checkout will land on; default origin/main, else main",
+    )
     args = parser.parse_args(argv)
     root = args.root.resolve()
     try:
-        diagnostics = check_architecture(root, root / args.policy, root / args.baseline)
+        diagnostics = check_architecture(root, root / args.policy, root / args.baseline, args.base)
     except (ConfigError, OSError) as exc:
         print(f"architecture configuration error: {exc}")
         return 2

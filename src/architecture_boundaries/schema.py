@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import tomllib
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
 from .diagnostics import ConfigError
-
-SCHEMA_VERSION = 2
 
 
 def load_toml(path: Path) -> dict[str, Any]:
@@ -45,8 +44,21 @@ def tables(value: object, where: str) -> list[Any]:
 
 
 def version(raw: dict[str, Any], where: str) -> None:
-    if type(raw["version"]) is not int or raw["version"] != SCHEMA_VERSION:
-        raise ConfigError(f"{where} version must be integer {SCHEMA_VERSION}")
+    """Require the file to name the running tool's major version.
+
+    The number marks which release's rules the recorded debt was reviewed under,
+    so a new major cannot silently reinterpret an old policy.
+    """
+    try:
+        release = metadata.version("architecture-boundaries")
+    except metadata.PackageNotFoundError as exc:
+        raise ConfigError("architecture-boundaries must be installed to know its own version") from exc
+    major = int(release.split(".")[0])
+    if type(raw["version"]) is not int or raw["version"] != major:
+        raise ConfigError(
+            f"{where} version must be integer {major}, the major version of architecture-boundaries "
+            f"{release}; review the release notes, then set it"
+        )
 
 
 def boolean(value: object, where: str) -> bool:
