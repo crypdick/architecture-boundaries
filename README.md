@@ -77,6 +77,10 @@ These are rules, not options.
   public module must bind each name in `__all__`: an import, `def`, `class`, or
   assignment. A name bound to a scanned module or package fails, because one such
   name would hand callers every name in that file.
+- **A public module never holds a module.** In a declared public module, a scanned
+  module may appear only as the base of an attribute access, `module.name`.
+  Storing, passing, or returning one fails, so no exported container, class, or
+  function can carry a whole file out under one name.
 - **`__all__` is the contract.** Another package may take only names a public
   module lists in `__all__`, whether by `from pkg.api import name` or by attribute
   access. Of the dunder names, only `__name__`, `__doc__`, `__file__`, `__all__`,
@@ -110,6 +114,9 @@ These are rules, not options.
 - **Unreadable loader targets need registration.** A recognized loader call whose
   target is not an absolute string literal fails unless its module is listed in
   `dynamic_loading`. A literal target is an import like any other.
+- **The import path is left alone.** Any use of `sys.path` in a scanned module
+  fails unless the module is listed in `dynamic_loading`: a changed path gives
+  first-party code a second import name that no gate checks.
 - **Debt shrinks.** Baseline entries are exact, carry a reason, and fail when stale.
 - **Nothing loosens.** The policy and the baseline may not grant more than Git
   history already holds. Editing them is not a way past a finding.
@@ -176,9 +183,9 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
 - `stdlib_only`: optional boolean, default false. Every scanned module may import
   only the standard library or first-party modules.
 - `dynamic_loading`: optional module-to-reason table. Permits a module's loader
-  calls whose target is not an absolute string literal and, under the standalone
-  and stdlib-only constraints, its loader calls of any kind. An entry for a module
-  with no such call fails.
+  calls whose target is not an absolute string literal, its uses of `sys.path`,
+  and, under the standalone and stdlib-only constraints, its loader calls of any
+  kind. An entry for a module with none of these fails.
 
 ## Baseline
 
@@ -314,10 +321,14 @@ first-party name: not on a call result, a local alias, or `__closure__`,
 The `__all__` contract covers `from` imports and attribute chains on a public
 module, and only the first name after the module: what a caller reaches through an
 exported object is not followed. An exported name must be bound by a top-level
-statement, so a name bound only inside `if`, `try`, or a function fails. Module
-values are caught when imported or assigned from a plain alias; a class, container,
-or function that holds a module is not. Names added through `globals()` or a module
-`__getattr__` are not seen.
+statement, so a name bound only inside `if`, `try`, or a function fails. Names
+added through `globals()` or a module `__getattr__` are not seen.
+
+A module value is an import-bound name, an attribute chain from one, or a literal
+loader call, used as anything but the base of an attribute access. Only public
+modules are held to that rule, so a container built in a private module and
+re-exported through the facade still carries a module out, as does a module taken
+from `sys.modules` or `getattr`.
 
 Files listed in `unchecked` are not parsed at all. A scanned module importing one
 is caught only when the import spells its path from the repository top. A
@@ -325,8 +336,11 @@ registered `dynamic_loading` module may load anything.
 
 The checker reads the working tree, not the index. Run it from a hook runner that
 stashes unstaged changes, as prek and pre-commit do, or a commit can record a
-policy the check never read. It doesn't see a `sys.path` change that gives
-first-party code another import name.
+policy the check never read.
+
+`sys.path` is matched by name, through any import alias. The checker doesn't see
+`getattr(sys, "path")`, `site.addsitedir`, a `.pth` file, or `PYTHONPATH`, each of
+which also gives first-party code another import name.
 
 New roles are free, so same-role packages that must not import each other can be
 given a role each. The role table is short enough to review; nothing else stops it.

@@ -70,6 +70,8 @@ class ModuleImports:
     loader_calls: tuple[LoaderCall, ...]
     first_party: tuple[FirstPartyImport, ...]
     symbol_uses: tuple[SymbolUse, ...]
+    module_values: tuple[tuple[int, str], ...]
+    """Line and module of each scanned module used as a value, not as the base of an attribute."""
 
 
 def scan_imports(modules: dict[str, SourceModule]) -> tuple[dict[str, ModuleImports], list[Diagnostic]]:
@@ -108,6 +110,7 @@ def scan_imports(modules: dict[str, SourceModule]) -> tuple[dict[str, ModuleImpo
             tuple(visitor.loader_calls),
             (*visitor.first_party, *reached),
             tuple(sorted(SymbolUse(*use) for use in visitor.symbol_uses)),
+            tuple(sorted(visitor.module_values)),
         )
     return scanned, diagnostics
 
@@ -221,6 +224,9 @@ class _ImportVisitor(ast.NodeVisitor):
         """Line, module, and name of each symbol taken from a scanned module."""
         self.reflections: set[tuple[int, str]] = set()
         """Line and attribute of each namespace read through an imported first-party name."""
+        self.module_values: set[tuple[int, str]] = set()
+        self._attribute_bases: set[int] = set()
+        """Identity of each call whose result is only read through an attribute."""
 
     def _add(self, target: str, line: int) -> None:
         if target.partition(".")[0] in self._first_party_roots:
@@ -274,7 +280,23 @@ class _ImportVisitor(ast.NodeVisitor):
         for target in sorted(targets):
             self._add(target, node.lineno)
 
+    def _note_value(self, node: ast.expr, *, base: bool) -> None:
+        """Record a mention of ``sys.path``, and a scanned module unless it is an attribute ``base``."""
+        if "sys.path" in _dotted_names(node, self._bindings):
+            # Any use counts: an alias or a callee can change the path as well as a method call here.
+            self.loader_calls.append(LoaderCall(node.lineno, "sys.path", known=False))
+        if not base:
+            self.module_values.update(
+                (node.lineno, name)
+                for name in _dotted_names(node, self._bindings, bound_only=True) & self._importable
+            )
+
+    def visit_Name(self, node: ast.Name) -> None:
+        # Reached only for a name that is not the root of an attribute chain.
+        self._note_value(node, base=not isinstance(node.ctx, ast.Load))
+
     def visit_Attribute(self, node: ast.Attribute) -> None:
+        self._note_value(node, base=False)
         # Python exposes each imported submodule as an attribute of its parent, so a
         # chain from an imported name can read a module this file never imports.
         for name in _dotted_names(node, self._bindings, bound_only=True):
@@ -287,11 +309,15 @@ class _ImportVisitor(ast.NodeVisitor):
         while isinstance(root, ast.Attribute):
             attributes.add(root.attr)
             root = root.value
+            self._note_value(root, base=True)
         if isinstance(root, ast.Name) and any(
             target.partition(".")[0] in self._first_party_roots for target in self._bindings.get(root.id, ())
         ):
             self.reflections.update((node.lineno, attribute) for attribute in attributes & _REFLECTION)
-        self.visit(root)
+        if isinstance(root, ast.Call):
+            self._attribute_bases.add(id(root))
+        if not isinstance(root, ast.Name):
+            self.visit(root)
 
     def visit_Call(self, node: ast.Call) -> None:
         for loader in sorted(_dotted_names(node.func, self._bindings) & _LOADERS):
@@ -299,6 +325,10 @@ class _ImportVisitor(ast.NodeVisitor):
             self.loader_calls.append(LoaderCall(node.lineno, loader, target is not None))
             if target is None:
                 continue
+            # A literal loader call is a module value like an imported name is.
+            returned = target.replace(":", ".")
+            if returned in self._importable and id(node) not in self._attribute_bases:
+                self.module_values.add((node.lineno, returned))
             if loader == "pkgutil.resolve_name":
                 # Both "pkg.mod:attr" and "pkg.mod.attr" import the longest module the name spells,
                 # but the part before a colon must itself be a module.

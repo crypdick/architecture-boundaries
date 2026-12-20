@@ -55,7 +55,10 @@ def check_import_limits(
             continue
         for call in unregistered:
             message = (
-                f"{call.loader} loads code -- use static stdlib imports; "
+                "sys.path can give first-party code a second import name the gates do not check "
+                "-- leave the import path alone; only modules registered in dynamic_loading may touch it"
+                if call.loader == "sys.path"
+                else f"{call.loader} loads code -- use static stdlib imports; "
                 "only registered test harnesses may load scripts"
                 if strict
                 else f"{call.loader} is called with a target the checker cannot read -- use a static import "
