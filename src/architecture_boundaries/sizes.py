@@ -44,9 +44,7 @@ def check_package_sizes(
             diagnostics.append(Diagnostic(baseline_path, 0, "architecture-policy", message))
         return diagnostics
 
-    lines: Counter[str] = Counter()
-    for name, module in modules.items():
-        lines[ownership.owners[name].root] += _code_lines(module.path)
+    lines = package_lines(modules, ownership)
     over = {root: count for root, count in lines.items() if count > limit}
 
     for root, count in sorted(over.items()):
@@ -70,6 +68,14 @@ def check_package_sizes(
         message = f"package-lines entry {root!r} no longer exceeds the {limit}-line limit; remove it"
         diagnostics.append(Diagnostic(baseline_path, 0, "architecture-baseline-stale", message))
     return diagnostics
+
+
+def package_lines(modules: dict[str, SourceModule], ownership: Ownership) -> Counter[str]:
+    """Count the code lines each package owns, by package root."""
+    lines: Counter[str] = Counter()
+    for name, module in modules.items():
+        lines[ownership.owners[name].root] += _code_lines(module.path)
+    return lines
 
 
 def _code_lines(path: Path) -> int:

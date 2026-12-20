@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from .baseline import load_baseline, unrecorded_violations
-from .boundaries import collect_dependencies, find_violations, stale_composition_roots
+from .boundaries import ancestor_imports, collect_dependencies, find_violations, stale_composition_roots
 from .budgets import check_inbound_budgets
 from .cycles import package_cycles, role_cycles
 from .diagnostics import ConfigError, Diagnostic
@@ -50,6 +50,7 @@ def check_architecture(
         dependencies, unresolved = collect_dependencies(modules, imports, ownership)
         diagnostics.extend(unresolved)
         diagnostics.extend(package_cycles(policy, dependencies))
+        diagnostics.extend(ancestor_imports(dependencies))
         diagnostics.extend(unrecorded_violations(find_violations(dependencies, policy), baseline, policy))
         diagnostics.extend(check_inbound_budgets(policy, modules, dependencies, baseline))
         diagnostics.extend(check_star_imports(modules, imports))

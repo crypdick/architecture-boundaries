@@ -23,8 +23,12 @@ _LOADERS = _LITERAL_LOADERS | {
     "importlib.machinery.SourcelessFileLoader",
     "importlib.machinery.ExtensionFileLoader",
 }
-# Either attribute hands back a namespace holding every name its owner never exported.
-_REFLECTION = frozenset({"__dict__", "__globals__"})
+# Each hands back a namespace holding every name its owner never exported, or a way to load one.
+_REFLECTION = frozenset({"__dict__", "__globals__", "__builtins__", "__loader__", "__spec__"})
+# Each decides what an import name loads, so changing one gives first-party code a second name.
+IMPORT_PATHS = frozenset({"sys.path", "sys.meta_path", "sys.path_hooks"})
+# Called bare, each returns a namespace that holds whatever modules the scope imported.
+_NAMESPACES = frozenset({"globals", "locals", "vars"})
 
 
 @dataclass(frozen=True)
@@ -225,6 +229,8 @@ class _ImportVisitor(ast.NodeVisitor):
         self.reflections: set[tuple[int, str]] = set()
         """Line and attribute of each namespace read through an imported first-party name."""
         self.module_values: set[tuple[int, str]] = set()
+        """Line and description of each module, or namespace holding one, used as a value."""
+        self._in_class_body = False
         self._attribute_bases: set[int] = set()
         """Identity of each call whose result is only read through an attribute."""
 
@@ -255,10 +261,35 @@ class _ImportVisitor(ast.NodeVisitor):
         for statement in node.orelse:
             self.visit(statement)
 
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        outer, self._in_class_body = self._in_class_body, True
+        self.generic_visit(node)
+        self._in_class_body = outer
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> None:
+        outer, self._in_class_body = self._in_class_body, False
+        self.generic_visit(node)
+        self._in_class_body = outer
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        self._visit_function(node)
+
+    def _note_bound(self, line: int, name: str) -> None:
+        # An import in a class body stores what it binds as an attribute of the class.
+        if self._in_class_body and name in self._importable:
+            self.module_values.add((line, f"the module {name!r}"))
+
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
             self.statements.append(Statement(node.lineno, alias.name))
             self._add(alias.name, node.lineno)
+            self._note_bound(node.lineno, alias.name if alias.asname else alias.name.partition(".")[0])
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         star = any(alias.name == "*" for alias in node.names)
@@ -271,6 +302,9 @@ class _ImportVisitor(ast.NodeVisitor):
         targets = set()
         for alias in node.names:
             submodule = f"{base}.{alias.name}"
+            self._note_bound(node.lineno, submodule)
+            if alias.name in _REFLECTION and base.partition(".")[0] in self._first_party_roots:
+                self.reflections.add((node.lineno, alias.name))
             if alias.name != "*" and submodule in self._importable:
                 targets.add(submodule)
                 continue
@@ -281,14 +315,18 @@ class _ImportVisitor(ast.NodeVisitor):
             self._add(target, node.lineno)
 
     def _note_value(self, node: ast.expr, *, base: bool) -> None:
-        """Record a mention of ``sys.path``, and a scanned module unless it is an attribute ``base``."""
-        if "sys.path" in _dotted_names(node, self._bindings):
-            # Any use counts: an alias or a callee can change the path as well as a method call here.
-            self.loader_calls.append(LoaderCall(node.lineno, "sys.path", known=False))
+        """Record a mention of the import path, and a scanned module unless it is an attribute ``base``."""
+        bound = _dotted_names(node, self._bindings, bound_only=True)
+        # Any use counts: an alias or a callee can change the path as well as a method call here.
+        # A module that imports sys also exposes it, so os.sys.path is the same list.
+        self.loader_calls.extend(
+            LoaderCall(node.lineno, path, known=False)
+            for path in sorted(IMPORT_PATHS)
+            if path in _dotted_names(node, self._bindings) or any(name.endswith(f".{path}") for name in bound)
+        )
         if not base:
             self.module_values.update(
-                (node.lineno, name)
-                for name in _dotted_names(node, self._bindings, bound_only=True) & self._importable
+                (node.lineno, f"the module {name!r}") for name in bound & self._importable
             )
 
     def visit_Name(self, node: ast.Name) -> None:
@@ -320,6 +358,12 @@ class _ImportVisitor(ast.NodeVisitor):
             self.visit(root)
 
     def visit_Call(self, node: ast.Call) -> None:
+        if not node.args:
+            self.module_values.update(
+                (node.lineno, f"the namespace {name}()")
+                for name in _dotted_names(node.func, self._bindings)
+                if name.removeprefix("builtins.") in _NAMESPACES
+            )
         for loader in sorted(_dotted_names(node.func, self._bindings) & _LOADERS):
             target = _literal_target(loader, node)
             self.loader_calls.append(LoaderCall(node.lineno, loader, target is not None))
@@ -328,7 +372,7 @@ class _ImportVisitor(ast.NodeVisitor):
             # A literal loader call is a module value like an imported name is.
             returned = target.replace(":", ".")
             if returned in self._importable and id(node) not in self._attribute_bases:
-                self.module_values.add((node.lineno, returned))
+                self.module_values.add((node.lineno, f"the module {returned!r}"))
             if loader == "pkgutil.resolve_name":
                 # Both "pkg.mod:attr" and "pkg.mod.attr" import the longest module the name spells,
                 # but the part before a colon must itself be a module.

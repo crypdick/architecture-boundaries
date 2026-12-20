@@ -22,9 +22,10 @@ code, not find a spelling the checker misses.
 
 Every module has one owning package and every package has one role, declared in
 `architecture.toml`. Every cross-package import must pass two independent gates: the
-target is the package's declared public module, and the importer's role may depend
-on the target's role. Budgets then cap how wide each API and how large each package
-may grow.
+target is the package's public module, and the importer's role may depend on the
+target's role. A package too large for one API is partitioned into internal
+packages, each behind its own API and hidden from the rest of the repository.
+Budgets then cap how wide each API and how large each package may grow.
 
 Requires Python 3.11+ and Git. No third-party runtime dependencies.
 
@@ -35,14 +36,14 @@ Add the hook to `prek.toml`, pinned to a release tag:
 ```toml
 [[repos]]
 repo = "https://github.com/crypdick/architecture-boundaries"
-rev = "v7.0.0"
+rev = "v8.0.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
 
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+https://github.com/crypdick/architecture-boundaries@v7.0.0" architecture-boundaries
+uvx --from "git+https://github.com/crypdick/architecture-boundaries@v8.0.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
@@ -66,9 +67,8 @@ These are rules, not options.
 - **Every module is owned.** An unclassified module fails the check.
 - **Every Python file is accounted for.** A file Git lists is either scanned under
   a source root or named in `unchecked` with a reason. Nothing is skipped silently.
-- **One facade.** A multi-module package with any public surface exposes exactly
-  `<package>.api`. Single-module packages expose their root. An empty list means
-  private-only.
+- **One facade.** A public multi-module package exposes exactly `<package>.api`. A
+  public single-module package exposes its root. Nobody picks the module.
 - **Public modules declare their surface.** Every declared public module, facade
   or single-module root, assigns `__all__` exactly once, at top level, to a literal
   list or tuple of distinct strings. Extending, recomputing, or reading it
@@ -85,9 +85,10 @@ These are rules, not options.
   module lists in `__all__`, whether by `from pkg.api import name` or by attribute
   access. Of the dunder names, only `__name__`, `__doc__`, `__file__`, `__all__`,
   and `__version__` are open. The owning package and composition roots are exempt.
-- **No namespace reflection.** `__dict__` or `__globals__` anywhere in an attribute
-  chain rooted at an imported first-party name fails in every scanned module,
-  including the owning package and composition roots.
+- **No namespace reflection.** `__dict__`, `__globals__`, `__builtins__`,
+  `__loader__`, or `__spec__` anywhere in an attribute chain rooted at an imported
+  first-party name, or imported by name from a first-party module, fails in every
+  scanned module, including the owning package and composition roots.
 - **Public modules stay narrow.** `__all__` may hold at most `api_max_exports`
   names. The limit is required, and no package gets its own.
 - **Packages stay small.** With `package_max_lines` set, a package may hold at most
@@ -100,29 +101,46 @@ These are rules, not options.
 - **Same-role peers are strangers.** Packages of one role may not import each
   other. A role cannot list itself in `allowed_dependencies`; peers that must
   share code move it into a role both may depend on.
+- **Big packages nest.** A package declared without a role is internal to the
+  package its root sits in, its enclosing package, and takes the role of its
+  anchor: the nearest enclosing package that has a role. Its public module may be
+  imported by its enclosing package and by packages nested in that package at any
+  depth, and by nobody else. So a package sees one level down: not what its
+  internal packages nest in turn.
+- **Roles gate only between anchors.** The direction gate, same-role rule
+  included, applies when importer and target have different anchors. Under one
+  anchor, visibility and the package DAG order the packages.
+- **Nothing imports upward.** A package may not import any module of a package it
+  is nested in, facade included. Shared code moves into a sibling internal
+  package. No baseline records one, and composition roots are not exempt.
+- **Internal packages are directories.** A single file cannot be one.
 - **`TYPE_CHECKING` imports count.** Both gates apply; the kind only labels the finding.
 - **Attribute access is an import.** `import app.core.api` then `app.core.internal.x`
   depends on `app.core.internal`: both gates apply, as kind `attribute-access`.
 - **Roles form a DAG.** Cycles in the role graph fail.
 - **Packages form a DAG.** Actual import cycles between packages fail, including
-  type-checking and composition-root edges. No baseline records one.
+  type-checking and composition-root edges. No baseline records one. An import
+  counts where its two ends part: between their anchors, or between the two
+  packages nested directly in the deepest package holding both. So an internal
+  package's imports are also those of every package it is nested in.
 - **Composition roots are exact, private, and used.** Only they bypass the two
-  gates and the contract. A root cannot be a declared public module. Only another
-  root may import one, even inside its own package, so exempt imports cannot be
-  passed back out. A root whose imports would all pass without the exemption fails
-  as stale.
+  gates and the contract, for internal packages too. A root cannot be a public
+  module. Only another root may import one, even inside its own package, so
+  exempt imports cannot be passed back out. A root whose imports would all pass
+  without the exemption fails as stale.
 - **Unreadable loader targets need registration.** A recognized loader call whose
   target is not an absolute string literal fails unless its module is listed in
   `dynamic_loading`. A literal target is an import like any other.
-- **The import path is left alone.** Any use of `sys.path` in a scanned module
-  fails unless the module is listed in `dynamic_loading`: a changed path gives
-  first-party code a second import name that no gate checks.
+- **The import path is left alone.** Any use of `sys.path`, `sys.meta_path`, or
+  `sys.path_hooks` in a scanned module fails unless the module is listed in
+  `dynamic_loading`: a changed path gives first-party code a second import name
+  that no gate checks.
 - **Debt shrinks.** Baseline entries are exact, carry a reason, and fail when stale.
 - **Nothing loosens.** The policy and the baseline may not grant more than Git
   history already holds. Editing them is not a way past a finding.
-- **The map is held too.** Source roots, declared packages, and each package's
-  role are fixed by history. Redrawing the packages removes a finding as surely as
-  an exemption does, so it is not allowed either.
+- **The map is held too.** Source roots, declared packages, each package's role,
+  and the set of roles are fixed by history. Redrawing the packages removes a
+  finding as surely as an exemption does, so it is not allowed either.
 - **One name for scanned code.** A symlink to scanned code fails, and so does a
   scanned module importing a file listed in `unchecked`.
 - **History is required.** With commits but no reachable base ref, the check fails
@@ -133,7 +151,7 @@ These are rules, not options.
 
 Unknown fields, malformed types, duplicate list entries, and stale declarations fail.
 
-- `version`: integer equal to the checker's major version, `7` for release 7.x.
+- `version`: integer equal to the checker's major version, `8` for release 8.x.
   Any other value fails. Upgrading to a new major means reviewing its release
   notes and setting the number by hand; see [Ratchet](#ratchet).
 - `source_roots`: nonempty array of `{path, module, exclude?}`. Paths are exact
@@ -152,16 +170,20 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
 - `roles`: nonempty table. Each role has `allowed_dependencies`, an exact list of
   other role names, and optional `violation_guidance` shown when another role
   wrongly imports it. A role may not list itself.
-- `packages`: array of `{name, root, role, public_modules, include_descendants?}`.
+- `packages`: array of `{name, root, role?, public, include_descendants?}`.
   Roots are unique exact modules. The deepest root owns a module's descendants
-  unless `include_descendants = false`. Public modules must exist and belong to
-  the package.
-- `package_families`: optional array of `{name, root_pattern, role, public_modules}`.
+  unless `include_descendants = false`. `public` is a boolean: `true` exposes the
+  one public module, which must exist and belong to the package, and `false`
+  makes the package private. Omitting `role` declares an internal package. Its
+  root must be a directory with `__init__.py`, and its enclosing package is the
+  package that would own that root were the internal package not declared;
+  having none fails. The enclosing package may itself be internal.
+- `package_families`: optional array of `{name, root_pattern, role, public}`.
   The only wildcard is a one-level `namespace.*`, expanding real package
-  directories. Public templates may use `{root}`. Empty families fail.
+  directories. Empty families fail. A family's packages always have a role.
 - `composition_roots`: optional exact module list. These modules bypass visibility,
   direction, and the `__all__` contract, but not ownership, budgets, package
-  cycles, or the reflection rule. None may be a declared public module, only
+  cycles, upward imports, or the reflection rule. None may be a public module, only
   another root may import one, and each must make at least one import that needs
   the exemption.
 - `default_violation_guidance`: optional remediation text for direction findings.
@@ -183,7 +205,7 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
 - `stdlib_only`: optional boolean, default false. Every scanned module may import
   only the standard library or first-party modules.
 - `dynamic_loading`: optional module-to-reason table. Permits a module's loader
-  calls whose target is not an absolute string literal, its uses of `sys.path`,
+  calls whose target is not an absolute string literal, its uses of the import path,
   and, under the standalone and stdlib-only constraints, its loader calls of any
   kind. An entry for a module with none of these fails.
 
@@ -193,10 +215,11 @@ Each rule is recorded separately; one import breaking two rules needs two
 entries. `rule` is `visibility`, `direction`, or `composition`, the last for a
 module that is not a composition root importing one. `imports` is an exact
 multiset: repeat a target for repeated occurrences. New targets, growth, and
-stale or reduced entries fail. Changing either role invalidates the entry.
+stale or reduced entries fail. Changing either role invalidates the entry. An
+internal package is recorded under its anchor's role.
 
 ```toml
-version = 7 # the checker's major version, as in the policy
+version = 8 # the checker's major version, as in the policy
 
 [[violations]]
 importer = "app.adapter.api"
@@ -251,8 +274,13 @@ after the branch forked. Relative to each commit:
   one level up or down, such as `src/app` as `app` and `src` as a flat root, is
   not a change.
 - A package declared at the commit stays declared while its root module exists,
-  keeps its role, stays private if it was private, and may not start owning its
-  descendants. Packages in a `package_families` entry are held the same way.
+  keeps its role, stays private if it was private, and keeps `include_descendants`
+  as it was. Packages in a `package_families` entry are held the same way.
+- A package with a role may not become internal, and an internal package may not
+  gain a role or change the package it is nested in. Inside one global package no
+  role gate applies, so nesting an existing package loosens as surely as widening
+  it does. New internal packages are carved, not converted.
+- `roles` may not gain a role.
 - `stdlib_only` may not be turned off, and `standalone_modules` may not lose a
   module that still exists.
 - `composition_roots` may not gain a module.
@@ -267,7 +295,10 @@ after the branch forked. Relative to each commit:
 - `package_lines` ceilings may not add up to more than they did. The total is
   held, not each ceiling, so renaming or splitting an oversized package passes:
   its debt moves with the code. Each part of a split rounds up on its own, so the
-  total may rise by 500 for each entry the baseline gains.
+  total may rise by 500 for each entry the baseline gains, and must fall by 500
+  for each it loses, so merging the parts back gains nothing. A package that
+  shrinks under the limit passes on its ceiling less the lines it still holds, so
+  trimming one package to the limit frees nothing for another.
 
 Tightening is free: remove entries, lower counts, lower budgets. An optional budget
 that was unset at the commit may be switched on with the debt it finds. A lowered budget
@@ -278,9 +309,10 @@ committing with `--no-verify` may loosen the policy or the baseline. That includ
 a refactor that moves recorded debt to another key, such as renaming a module that
 has a `violations` entry or changing a package's role.
 
-New packages and new roles are free: carving a package out of another, or adding
-one with its code, needs no permission. Deleting a package's code frees its
-declaration.
+New packages are free: carving a package out of another, or adding one with its
+code, needs no permission. Deleting a package's code frees its declaration. New
+roles are not free: a role for each package would undo the same-role rule, and a
+package that needs partitioning nests internal packages instead.
 
 A commit binds only when its policy carries the same `version` as the working
 tree. A repository with no commits, a commit from before the policy first existed,
@@ -313,22 +345,23 @@ the import.
 It doesn't see `sys.modules[...]` lookups, `getattr` or `vars` on a module, modules
 reached through an alias assigned from an import, loaders it does not recognize
 (`importlib.__import__`, `runpy`, `exec`), a loader passed around rather than
-called, subprocesses, or data-file access. The reflection rule matches the
-attributes `__dict__` and `__globals__` only, on chains rooted at an imported
-first-party name: not on a call result, a local alias, or `__closure__`,
-`__code__`, and `__wrapped__`.
+called, subprocesses, or data-file access. The reflection rule matches its five
+attributes only, on chains rooted at an imported first-party name: not on a call
+result, a local alias, or `__closure__`, `__code__`, and `__wrapped__`.
 
 The `__all__` contract covers `from` imports and attribute chains on a public
 module, and only the first name after the module: what a caller reaches through an
 exported object is not followed. An exported name must be bound by a top-level
 statement, so a name bound only inside `if`, `try`, or a function fails. Names
-added through `globals()` or a module `__getattr__` are not seen.
+added through a module `__getattr__` are not seen.
 
 A module value is an import-bound name, an attribute chain from one, or a literal
-loader call, used as anything but the base of an attribute access. Only public
-modules are held to that rule, so a container built in a private module and
-re-exported through the facade still carries a module out, as does a module taken
-from `sys.modules` or `getattr`.
+loader call, used as anything but the base of an attribute access; an import in a
+class body that binds a module; or a bare call of `globals()`, `locals()`, or
+`vars()`, whose result holds every module its scope imported. Only public modules
+are held to that rule, so a container built in a private module and re-exported
+through the facade still carries a module out, as does a module taken from
+`sys.modules`, `getattr`, or a renamed `globals`.
 
 Files listed in `unchecked` are not parsed at all. A scanned module importing one
 is caught only when the import spells its path from the repository top. A
@@ -338,12 +371,19 @@ The checker reads the working tree, not the index. Run it from a hook runner tha
 stashes unstaged changes, as prek and pre-commit do, or a commit can record a
 policy the check never read.
 
-`sys.path` is matched by name, through any import alias. The checker doesn't see
-`getattr(sys, "path")`, `site.addsitedir`, a `.pth` file, or `PYTHONPATH`, each of
-which also gives first-party code another import name.
+The import path is matched by name, through any import alias and through another
+module's `sys` attribute, as in `os.sys.path`. The checker doesn't see
+`getattr(sys, "path")`, `vars(sys)["path"]`, `sys.__dict__["path"]`, `sys` under a
+local alias, `site.addsitedir`, a `.pth` file, or `PYTHONPATH`, each of which also
+gives first-party code another import name.
 
-New roles are free, so same-role packages that must not import each other can be
-given a role each. The role table is short enough to review; nothing else stops it.
+A package carved out of another may declare any existing role, which changes
+which roles its modules may import; the ratchet does not hold it.
+
+Nothing tells a sensible partition from a mechanical one. Moving `part.py` to
+`part/__init__.py` keeps its import name and makes it a directory, so one internal
+package per file passes the line budget wherever the files form no cycle, declare
+`__all__`, and import nothing from the package they are nested in.
 
 ## Develop
 

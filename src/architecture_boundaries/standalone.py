@@ -6,6 +6,7 @@ import sys
 from typing import TYPE_CHECKING
 
 from .diagnostics import Diagnostic
+from .imports import IMPORT_PATHS
 
 if TYPE_CHECKING:
     from .discovery import SourceModule
@@ -55,9 +56,9 @@ def check_import_limits(
             continue
         for call in unregistered:
             message = (
-                "sys.path can give first-party code a second import name the gates do not check "
+                f"{call.loader} can give first-party code a second import name the gates do not check "
                 "-- leave the import path alone; only modules registered in dynamic_loading may touch it"
-                if call.loader == "sys.path"
+                if call.loader in IMPORT_PATHS
                 else f"{call.loader} loads code -- use static stdlib imports; "
                 "only registered test harnesses may load scripts"
                 if strict

@@ -45,11 +45,14 @@ class Role:
 
 
 @dataclass(frozen=True)
-class Package:
+class DeclaredPackage:
+    """A package as the policy states it; ownership resolves it against the source tree."""
+
     name: str
     root: str
-    role: str
-    public_modules: frozenset[str]
+    role: str | None
+    """``None`` for an internal package, which takes the role of the package enclosing it."""
+    public: bool
     include_descendants: bool = True
 
 
@@ -60,7 +63,7 @@ class PackageFamily:
     name: str
     prefix: str
     role: str
-    public_templates: tuple[str, ...]
+    public: bool
 
 
 @dataclass(frozen=True)
@@ -69,7 +72,7 @@ class Policy:
     path: Path
     source_roots: tuple[SourceRoot, ...]
     roles: dict[str, Role]
-    packages: tuple[Package, ...]
+    packages: tuple[DeclaredPackage, ...]
     package_families: tuple[PackageFamily, ...]
     composition_roots: frozenset[str]
     default_violation_guidance: str
@@ -183,19 +186,23 @@ def _known_role(item: dict[str, Any], where: str, roles: dict[str, Role]) -> str
     return role
 
 
-def _package(entry: object, where: str, roles: dict[str, Role]) -> Package:
-    required = {"name", "root", "role", "public_modules"}
-    item = schema.table(entry, where, required | {"include_descendants"}, required)
-    root = schema.module_name(item["root"], f"{where}.root")
-    public = schema.module_names(item["public_modules"], f"{where}.public_modules")
-    outside = [name for name in public if name != root and not name.startswith(f"{root}.")]
-    if outside:
-        raise ConfigError(f"{where} exposes {outside[0]!r} outside its root {root!r}")
-    return Package(
+def _reject_public_modules(entry: object, where: str) -> None:
+    if isinstance(entry, dict) and "public_modules" in entry:
+        raise ConfigError(
+            f"{where}.public_modules is no longer a field; set public = true to expose the package's "
+            "one public module, or public = false for a private package"
+        )
+
+
+def _package(entry: object, where: str, roles: dict[str, Role]) -> DeclaredPackage:
+    _reject_public_modules(entry, where)
+    required = {"name", "root", "public"}
+    item = schema.table(entry, where, required | {"role", "include_descendants"}, required)
+    return DeclaredPackage(
         name=schema.module_name(item["name"], f"{where}.name"),
-        root=root,
-        role=_known_role(item, where, roles),
-        public_modules=frozenset(public),
+        root=schema.module_name(item["root"], f"{where}.root"),
+        role=_known_role(item, where, roles) if "role" in item else None,
+        public=schema.boolean(item["public"], f"{where}.public"),
         include_descendants=schema.boolean(
             item.get("include_descendants", True), f"{where}.include_descendants"
         ),
@@ -203,20 +210,17 @@ def _package(entry: object, where: str, roles: dict[str, Role]) -> Package:
 
 
 def _family(entry: object, where: str, roles: dict[str, Role]) -> PackageFamily:
-    item = schema.table(entry, where, {"name", "root_pattern", "role", "public_modules"})
+    _reject_public_modules(entry, where)
+    item = schema.table(entry, where, {"name", "root_pattern", "role", "public"})
     pattern = schema.text(item["root_pattern"], f"{where}.root_pattern")
     # One level only: a recursive wildcard would promote implementation subpackages to peers.
     if not pattern.endswith(".*"):
         raise ConfigError(f"{where}.root_pattern must end in a one-level '.*'")
-    prefix = schema.module_name(pattern.removesuffix(".*"), f"{where}.root_pattern")
-    templates = schema.strings(item["public_modules"], f"{where}.public_modules")
-    for template in templates:
-        schema.module_name(template.replace("{root}", prefix), f"{where}.public_modules")
     return PackageFamily(
         name=schema.module_name(item["name"], f"{where}.name"),
-        prefix=prefix,
+        prefix=schema.module_name(pattern.removesuffix(".*"), f"{where}.root_pattern"),
         role=_known_role(item, where, roles),
-        public_templates=tuple(templates),
+        public=schema.boolean(item["public"], f"{where}.public"),
     )
 
 

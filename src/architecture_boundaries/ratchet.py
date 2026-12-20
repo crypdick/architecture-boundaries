@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import schema
 from .diagnostics import ConfigError, Diagnostic
-from .sizes import CEILING_STEP, ceiling_for
+from .sizes import CEILING_STEP, ceiling_for, package_lines
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -97,7 +97,7 @@ def check_ratchet(  # noqa: PLR0913 -- the files, the base, and the tree the pol
             for message in (
                 *_grown_violations(then, now),
                 *_grown_counts(then, now),
-                *_grown_package_lines(then, now),
+                *_grown_package_lines(then, now, modules, ownership),
             )
         )
     return diagnostics
@@ -189,6 +189,8 @@ def _loosened_grants(then: _State, now: _State) -> Iterator[str]:
 def _grants(policy: dict[str, Any]) -> dict[str, set[str]]:
     """Map each place the policy hands out an exemption or a permission to the names it holds."""
     grants = {"composition_roots": set(_strings(policy.get("composition_roots")))}
+    # A role for each package would undo the rule that same-role peers are strangers.
+    grants["roles"] = set(_table(policy.get("roles")))
     for table in _GRANT_TABLES:
         grants[table] = set(_strings(list(_table(policy.get(table)))))
     # Joined to the root's path, so restating a root deeper or shallower keeps its excludes comparable.
@@ -222,8 +224,14 @@ def _loosened_structure(
         if name in modules:
             yield f"standalone_modules lost {name!r}, which it held at {then.label}"
 
+    yield from _redrawn_packages(then, modules, ownership)
+
+
+def _redrawn_packages(then: _State, modules: dict[str, SourceModule], ownership: Ownership) -> Iterator[str]:
+    """Hold each package the commit declared: still declared, same role, same place, no wider."""
     declared = {package.root: package for package in ownership.packages}
-    for root, (role, public, owned_descendants) in sorted(_packages(then.policy, modules).items()):
+    before = _packages(then.policy, modules)
+    for root, (role, public, owned_descendants) in sorted(before.items()):
         # A package may go when its code goes.
         if root not in modules:
             continue
@@ -234,12 +242,33 @@ def _loosened_structure(
                 "so another package would absorb its modules"
             )
             continue
-        if package.role != role:
-            yield f"package {root!r} had role {role!r} at {then.label} and now has {package.role!r}"
-        if package.public_modules and not public:
+        # Inside one global package's tree no role gate applies, so dropping a role loosens too.
+        if package.enclosing is None and package.role != role:
+            was = "was internal" if role is None else f"had role {role!r}"
+            yield f"package {root!r} {was} at {then.label} and now has role {package.role!r}"
+        elif package.enclosing is not None and role is not None:
+            yield f"package {root!r} had role {role!r} at {then.label} and is now internal"
+        elif package.enclosing is not None and package.enclosing.root != _enclosing(root, before):
+            # Its role and who may import it both come from where it is nested.
+            yield (
+                f"internal package {root!r} was nested in {_enclosing(root, before)!r} at {then.label} "
+                f"and is now nested in {package.enclosing.root!r}"
+            )
+        if package.public_module and not public:
             yield f"package {root!r} was private at {then.label} and now exposes a public module"
-        if package.include_descendants and not owned_descendants:
-            yield f"package {root!r} now owns its descendants, which it did not at {then.label}"
+        if package.include_descendants != owned_descendants:
+            change = "now owns" if package.include_descendants else "no longer owns"
+            yield f"package {root!r} {change} its descendants, unlike at {then.label}"
+
+
+def _enclosing(root: str, packages: dict[str, tuple[object, bool, bool]]) -> str | None:
+    """Return the root of the nearest package above ``root`` that owned its descendants."""
+    candidate = root.rpartition(".")[0]
+    while candidate:
+        if candidate in packages and packages[candidate][2]:
+            return candidate
+        candidate = candidate.rpartition(".")[0]
+    return None
 
 
 def _source_roots(policy: dict[str, Any]) -> dict[tuple[str, str], str]:
@@ -267,20 +296,22 @@ def _packages(
 ) -> dict[str, tuple[object, bool, bool]]:
     """Map each package root a policy declares to its role, whether it is public, and whether it owns descendants.
 
+    The role is ``None`` for an internal package.
+
     A family is expanded over today's tree: what matters is which of today's
     packages the committed policy would have declared.
     """
     packages: dict[str, tuple[object, bool, bool]] = {}
     for entry in _tables(policy.get("packages")):
         if isinstance(root := entry.get("root"), str):
-            public = bool(_strings(entry.get("public_modules")))
+            public = entry.get("public") is True
             packages[root] = (entry.get("role"), public, entry.get("include_descendants") is not False)
     for family in _tables(policy.get("package_families")):
         pattern = family.get("root_pattern")
         if not isinstance(pattern, str) or not pattern.endswith(".*"):
             continue
         prefix = pattern.removesuffix(".*")
-        public = bool(_strings(family.get("public_modules")))
+        public = family.get("public") is True
         for module in modules.values():
             if module.is_package and module.name.rpartition(".")[0] == prefix:
                 packages.setdefault(module.name, (family.get("role"), public, True))
@@ -348,12 +379,15 @@ def _grown_counts(then: _State, now: _State) -> Iterator[str]:
                 yield f"{table} entry {name!r} was {recorded} at {then.label} and rose to {count}"
 
 
-def _grown_package_lines(then: _State, now: _State) -> Iterator[str]:
+def _grown_package_lines(
+    then: _State, now: _State, modules: dict[str, SourceModule], ownership: Ownership
+) -> Iterator[str]:
     """Hold the total of all ceilings, not each one.
 
     Renaming or splitting an oversized package stays possible: its debt moves
     with the code. Each ceiling is rounded up to a step, so a split may add one
-    step for each entry it adds.
+    step for each entry it adds. A package that shrank under the limit passes on
+    only the room it gave up, not the lines it still holds.
     """
     limits = _tightened_limit(then, now, "package_max_lines")
     if limits is None:
@@ -367,8 +401,16 @@ def _grown_package_lines(then: _State, now: _State) -> Iterator[str]:
         for package, ceiling in ceilings.items()
         if package not in before and limit_after < limit_before and ceiling <= ceiling_for(limit_before)
     ]
-    added = max(0, len(ceilings) - len(newly_covered) - len(before))
-    allowed = sum(before.values()) + sum(newly_covered) + added * CEILING_STEP
+    shrunk = [package for package in before if package not in ceilings and package in modules]
+    kept = package_lines(modules, ownership) if shrunk else {}
+    # Signed, so merging the parts back gives the step up again.
+    added = len(ceilings) - len(newly_covered) - len(before)
+    allowed = (
+        sum(before.values())
+        - sum(kept[package] for package in shrunk)
+        + sum(newly_covered)
+        + added * CEILING_STEP
+    )
     total = sum(ceilings.values())
     if total > allowed:
         yield (
