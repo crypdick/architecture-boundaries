@@ -29,10 +29,24 @@ def role_cycles(policy: Policy) -> list[Diagnostic]:
 
 
 def package_cycles(policy: Policy, dependencies: list[Dependency]) -> list[Diagnostic]:
+    """Reject cycles among global packages and among the packages nested directly in any one package.
+
+    Each import is lifted to the level where its two ends part: between the two
+    anchors, or between the two children of the deepest package holding both.
+    Every package sits at one level, so one graph holds them all.
+    """
     graph: defaultdict[str, set[str]] = defaultdict(set)
     for dependency in dependencies:
-        if dependency.source != dependency.target:
-            graph[dependency.source.root].add(dependency.target.root)
+        # Outermost first, so the two chains agree up to the deepest package holding both ends.
+        source, target = dependency.source.chain[::-1], dependency.target.chain[::-1]
+        shared = next(
+            (index for index, pair in enumerate(zip(source, target, strict=False)) if pair[0] != pair[1]),
+            min(len(source), len(target)),
+        )
+        # One end holding the other is no edge: a package may import what is nested in it,
+        # and the reverse is an ancestor import.
+        if shared < len(source) and shared < len(target):
+            graph[source[shared].root].add(target[shared].root)
     return [
         Diagnostic(policy.path.as_posix(), 0, "architecture-package-cycle", " -> ".join(cycle))
         for cycle in _cycles(graph)

@@ -189,6 +189,8 @@ def _loosened_grants(then: _State, now: _State) -> Iterator[str]:
 def _grants(policy: dict[str, Any]) -> dict[str, set[str]]:
     """Map each place the policy hands out an exemption or a permission to the names it holds."""
     grants = {"composition_roots": set(_strings(policy.get("composition_roots")))}
+    # A role for each package would undo the rule that same-role peers are strangers.
+    grants["roles"] = set(_table(policy.get("roles")))
     for table in _GRANT_TABLES:
         grants[table] = set(_strings(list(_table(policy.get(table)))))
     # Joined to the root's path, so restating a root deeper or shallower keeps its excludes comparable.
@@ -234,9 +236,11 @@ def _loosened_structure(
                 "so another package would absorb its modules"
             )
             continue
-        if package.role != role:
-            yield f"package {root!r} had role {role!r} at {then.label} and now has {package.role!r}"
-        if package.public_modules and not public:
+        # Nesting only narrows who may import a package, so a global package may become internal.
+        if package.enclosing is None and package.role != role:
+            was = "was internal" if role is None else f"had role {role!r}"
+            yield f"package {root!r} {was} at {then.label} and now has role {package.role!r}"
+        if package.public_module and not public:
             yield f"package {root!r} was private at {then.label} and now exposes a public module"
         if package.include_descendants and not owned_descendants:
             yield f"package {root!r} now owns its descendants, which it did not at {then.label}"
@@ -267,24 +271,31 @@ def _packages(
 ) -> dict[str, tuple[object, bool, bool]]:
     """Map each package root a policy declares to its role, whether it is public, and whether it owns descendants.
 
+    The role is ``None`` for an internal package.
+
     A family is expanded over today's tree: what matters is which of today's
     packages the committed policy would have declared.
     """
     packages: dict[str, tuple[object, bool, bool]] = {}
     for entry in _tables(policy.get("packages")):
         if isinstance(root := entry.get("root"), str):
-            public = bool(_strings(entry.get("public_modules")))
+            public = _was_public(entry)
             packages[root] = (entry.get("role"), public, entry.get("include_descendants") is not False)
     for family in _tables(policy.get("package_families")):
         pattern = family.get("root_pattern")
         if not isinstance(pattern, str) or not pattern.endswith(".*"):
             continue
         prefix = pattern.removesuffix(".*")
-        public = bool(_strings(family.get("public_modules")))
+        public = _was_public(family)
         for module in modules.values():
             if module.is_package and module.name.rpartition(".")[0] == prefix:
                 packages.setdefault(module.name, (family.get("role"), public, True))
     return packages
+
+
+def _was_public(entry: dict[str, Any]) -> bool:
+    # A commit from before ``public`` replaced ``public_modules`` listed the modules instead.
+    return entry.get("public") is True or bool(_strings(entry.get("public_modules")))
 
 
 def _loosened_budgets(then: _State, now: _State) -> Iterator[str]:

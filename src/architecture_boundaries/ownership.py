@@ -4,14 +4,35 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 from .diagnostics import Diagnostic
-from .policy import Package
+from .policy import DeclaredPackage
 
 if TYPE_CHECKING:
     from .discovery import SourceModule
     from .policy import Policy
+
+
+@dataclass(frozen=True)
+class Package:
+    """A declared package, resolved against the source tree."""
+
+    name: str
+    root: str
+    role: str
+    """The declared role; an internal package has the role of its anchor."""
+    public_module: str | None
+    """``<root>.api`` for a multi-module package, the root for a single module, ``None`` when private."""
+    include_descendants: bool
+    enclosing: Package | None = None
+    """The package an internal package is nested in; ``None`` for a global package."""
+
+    @cached_property
+    def chain(self) -> tuple[Package, ...]:
+        """This package, then each package enclosing it, ending at its anchor: the first global one."""
+        return (self, *(self.enclosing.chain if self.enclosing else ()))
 
 
 @dataclass(frozen=True)
@@ -25,29 +46,60 @@ def resolve_ownership(policy: Policy, modules: dict[str, SourceModule]) -> tuple
     def finding(message: str) -> Diagnostic:
         return Diagnostic(policy.path.as_posix(), 0, "architecture-policy", message)
 
-    packages, messages = _declared_packages(policy, modules)
-    by_root = {package.root: package for package in packages}
-    owners = {name: owner for name in modules if (owner := _owner(name, by_root)) is not None}
+    declared, messages = _declared_packages(policy, modules)
+    by_root = {package.root: package for package in declared}
+    owner_roots = {name: root for name in modules if (root := _owner(name, by_root)) is not None}
+    size = Counter(owner_roots.values())
+
+    resolved: dict[str, Package] = {}
+    # Outermost first: an enclosing package's root is a prefix of the roots nested in it.
+    for entry in sorted(declared, key=lambda entry: len(entry.root)):
+        public = None
+        if entry.public:
+            public = f"{entry.root}.api" if size[entry.root] > 1 else entry.root
+        enclosing = None
+        if entry.role is None:
+            enclosing = resolved.get(_owner(entry.root, by_root, below=True) or "")
+            if enclosing is None:
+                messages.append(
+                    f"internal package {entry.name!r} has no role and no enclosing package; "
+                    "nest it inside a declared package that owns its descendants, or give it a role"
+                )
+            # One internal package per file would be a free way past the package line budget.
+            if entry.root in modules and not modules[entry.root].is_package:
+                messages.append(
+                    f"internal package {entry.name!r} must be a directory with __init__.py, "
+                    f"not the single file {entry.root!r}"
+                )
+        role = entry.role or (enclosing.role if enclosing else "")
+        resolved.setdefault(
+            entry.root,
+            Package(entry.name, entry.root, role, public, entry.include_descendants, enclosing),
+        )
+    packages = [resolved[entry.root] for entry in declared]
+    owners = {name: resolved[root] for name, root in owner_roots.items()}
 
     for package in packages:
+        public = package.public_module
         if package.root not in modules:
             messages.append(f"package {package.name!r} has unknown root module {package.root!r}")
-        for public in sorted(package.public_modules):
-            if public not in modules:
-                messages.append(f"package {package.name!r} exposes unknown module {public!r}")
-            elif owners.get(public) != package:
-                messages.append(f"public module {public!r} is owned by another package")
+        elif public is not None and public not in modules:
+            messages.append(
+                f"public multi-module package {package.name!r} has no facade module {public!r}; "
+                "add it, or set public = false"
+            )
+        elif public is not None and owners[public] != package:
+            messages.append(f"public module {public!r} is owned by another package")
     messages.extend(
         f"stale exact module reference {name!r}"
         for name in sorted(policy.composition_roots | policy.standalone_modules | policy.dynamic_loading)
         if name not in modules
     )
-    messages.extend(_facade_findings(packages, owners))
     # A root's imports escape the gates; other packages importing it would carry them out.
     messages.extend(
         f"composition root {name!r} is a declared public module; it cannot be both"
         for name in sorted(policy.composition_roots)
-        if any(name in package.public_modules for package in packages)
+        if any(name == package.public_module for package in packages)
     )
 
     diagnostics = [finding(message) for message in messages]
@@ -64,7 +116,9 @@ def resolve_ownership(policy: Policy, modules: dict[str, SourceModule]) -> tuple
     return Ownership(tuple(packages), owners), diagnostics
 
 
-def _declared_packages(policy: Policy, modules: dict[str, SourceModule]) -> tuple[list[Package], list[str]]:
+def _declared_packages(
+    policy: Policy, modules: dict[str, SourceModule]
+) -> tuple[list[DeclaredPackage], list[str]]:
     packages = list(policy.packages)
     messages = []
     for family in policy.package_families:
@@ -76,13 +130,11 @@ def _declared_packages(policy: Policy, modules: dict[str, SourceModule]) -> tupl
         if not children:
             messages.append(f"package family {family.name!r} matches no first-party packages")
         packages.extend(
-            Package(
+            DeclaredPackage(
                 name=f"{family.name}:{child.rpartition('.')[2]}",
                 root=child,
                 role=family.role,
-                public_modules=frozenset(
-                    template.replace("{root}", child) for template in family.public_templates
-                ),
+                public=family.public,
             )
             for child in children
         )
@@ -93,25 +145,16 @@ def _declared_packages(policy: Policy, modules: dict[str, SourceModule]) -> tupl
     return packages, messages
 
 
-def _owner(module: str, by_root: dict[str, Package]) -> Package | None:
-    """Return the package with the deepest root that owns ``module``."""
-    candidate = module
+def _owner(module: str, by_root: dict[str, DeclaredPackage], *, below: bool = False) -> str | None:
+    """Return the deepest package root that owns ``module``.
+
+    ``below`` skips a package rooted at ``module`` itself, giving the owner the
+    module would have if that package were not declared.
+    """
+    candidate = module.rpartition(".")[0] if below else module
     while candidate:
         package = by_root.get(candidate)
         if package is not None and (candidate == module or package.include_descendants):
-            return package
+            return candidate
         candidate = candidate.rpartition(".")[0]
     return None
-
-
-def _facade_findings(packages: list[Package], owners: dict[str, Package]) -> list[str]:
-    """Require the one conventional facade for every public multi-module package."""
-    size = Counter(package.root for package in owners.values())
-    return [
-        f"multi-module package {package.root!r} must expose exactly {package.root}.api; "
-        f"declared public modules: {', '.join(sorted(package.public_modules))}"
-        for package in packages
-        if size[package.root] > 1
-        and package.public_modules
-        and package.public_modules != {f"{package.root}.api"}
-    ]

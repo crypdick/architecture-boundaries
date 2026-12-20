@@ -22,9 +22,10 @@ code, not find a spelling the checker misses.
 
 Every module has one owning package and every package has one role, declared in
 `architecture.toml`. Every cross-package import must pass two independent gates: the
-target is the package's declared public module, and the importer's role may depend
-on the target's role. Budgets then cap how wide each API and how large each package
-may grow.
+target is the package's public module, and the importer's role may depend on the
+target's role. A package too large for one API is partitioned into internal
+packages, each behind its own API and hidden from the rest of the repository.
+Budgets then cap how wide each API and how large each package may grow.
 
 Requires Python 3.11+ and Git. No third-party runtime dependencies.
 
@@ -66,9 +67,8 @@ These are rules, not options.
 - **Every module is owned.** An unclassified module fails the check.
 - **Every Python file is accounted for.** A file Git lists is either scanned under
   a source root or named in `unchecked` with a reason. Nothing is skipped silently.
-- **One facade.** A multi-module package with any public surface exposes exactly
-  `<package>.api`. Single-module packages expose their root. An empty list means
-  private-only.
+- **One facade.** A public multi-module package exposes exactly `<package>.api`. A
+  public single-module package exposes its root. Nobody picks the module.
 - **Public modules declare their surface.** Every declared public module, facade
   or single-module root, assigns `__all__` exactly once, at top level, to a literal
   list or tuple of distinct strings. Extending, recomputing, or reading it
@@ -100,17 +100,34 @@ These are rules, not options.
 - **Same-role peers are strangers.** Packages of one role may not import each
   other. A role cannot list itself in `allowed_dependencies`; peers that must
   share code move it into a role both may depend on.
+- **Big packages nest.** A package declared without a role is internal to the
+  package its root sits in, its enclosing package, and takes the role of its
+  anchor: the nearest enclosing package that has a role. Its public module may be
+  imported by its enclosing package and by packages nested in that package at any
+  depth, and by nobody else. So a package sees one level down: not what its
+  internal packages nest in turn.
+- **Roles gate only between anchors.** The direction gate, same-role rule
+  included, applies when importer and target have different anchors. Under one
+  anchor, visibility and the package DAG order the packages.
+- **Nothing imports upward.** A package may not import any module of a package it
+  is nested in, facade included. Shared code moves into a sibling internal
+  package. No baseline records one, and composition roots are not exempt.
+- **Internal packages are directories.** One internal package per file would be a
+  free way past the line budget.
 - **`TYPE_CHECKING` imports count.** Both gates apply; the kind only labels the finding.
 - **Attribute access is an import.** `import app.core.api` then `app.core.internal.x`
   depends on `app.core.internal`: both gates apply, as kind `attribute-access`.
 - **Roles form a DAG.** Cycles in the role graph fail.
 - **Packages form a DAG.** Actual import cycles between packages fail, including
-  type-checking and composition-root edges. No baseline records one.
+  type-checking and composition-root edges. No baseline records one. An import
+  counts where its two ends part: between their anchors, or between the two
+  packages nested directly in the deepest package holding both. So an internal
+  package's imports are also those of every package it is nested in.
 - **Composition roots are exact, private, and used.** Only they bypass the two
-  gates and the contract. A root cannot be a declared public module. Only another
-  root may import one, even inside its own package, so exempt imports cannot be
-  passed back out. A root whose imports would all pass without the exemption fails
-  as stale.
+  gates and the contract, for internal packages too. A root cannot be a public
+  module. Only another root may import one, even inside its own package, so
+  exempt imports cannot be passed back out. A root whose imports would all pass
+  without the exemption fails as stale.
 - **Unreadable loader targets need registration.** A recognized loader call whose
   target is not an absolute string literal fails unless its module is listed in
   `dynamic_loading`. A literal target is an import like any other.
@@ -120,9 +137,9 @@ These are rules, not options.
 - **Debt shrinks.** Baseline entries are exact, carry a reason, and fail when stale.
 - **Nothing loosens.** The policy and the baseline may not grant more than Git
   history already holds. Editing them is not a way past a finding.
-- **The map is held too.** Source roots, declared packages, and each package's
-  role are fixed by history. Redrawing the packages removes a finding as surely as
-  an exemption does, so it is not allowed either.
+- **The map is held too.** Source roots, declared packages, each package's role,
+  and the set of roles are fixed by history. Redrawing the packages removes a
+  finding as surely as an exemption does, so it is not allowed either.
 - **One name for scanned code.** A symlink to scanned code fails, and so does a
   scanned module importing a file listed in `unchecked`.
 - **History is required.** With commits but no reachable base ref, the check fails
@@ -152,16 +169,20 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
 - `roles`: nonempty table. Each role has `allowed_dependencies`, an exact list of
   other role names, and optional `violation_guidance` shown when another role
   wrongly imports it. A role may not list itself.
-- `packages`: array of `{name, root, role, public_modules, include_descendants?}`.
+- `packages`: array of `{name, root, role?, public, include_descendants?}`.
   Roots are unique exact modules. The deepest root owns a module's descendants
-  unless `include_descendants = false`. Public modules must exist and belong to
-  the package.
-- `package_families`: optional array of `{name, root_pattern, role, public_modules}`.
+  unless `include_descendants = false`. `public` is a boolean: `true` exposes the
+  one public module, which must exist and belong to the package, and `false`
+  makes the package private. Omitting `role` declares an internal package. Its
+  root must be a directory with `__init__.py`, and its enclosing package is the
+  package that would own that root were the internal package not declared;
+  having none fails. The enclosing package may itself be internal.
+- `package_families`: optional array of `{name, root_pattern, role, public}`.
   The only wildcard is a one-level `namespace.*`, expanding real package
-  directories. Public templates may use `{root}`. Empty families fail.
+  directories. Empty families fail. A family's packages always have a role.
 - `composition_roots`: optional exact module list. These modules bypass visibility,
   direction, and the `__all__` contract, but not ownership, budgets, package
-  cycles, or the reflection rule. None may be a declared public module, only
+  cycles, upward imports, or the reflection rule. None may be a public module, only
   another root may import one, and each must make at least one import that needs
   the exemption.
 - `default_violation_guidance`: optional remediation text for direction findings.
@@ -193,7 +214,8 @@ Each rule is recorded separately; one import breaking two rules needs two
 entries. `rule` is `visibility`, `direction`, or `composition`, the last for a
 module that is not a composition root importing one. `imports` is an exact
 multiset: repeat a target for repeated occurrences. New targets, growth, and
-stale or reduced entries fail. Changing either role invalidates the entry.
+stale or reduced entries fail. Changing either role invalidates the entry. An
+internal package is recorded under its anchor's role.
 
 ```toml
 version = 7 # the checker's major version, as in the policy
@@ -253,6 +275,9 @@ after the branch forked. Relative to each commit:
 - A package declared at the commit stays declared while its root module exists,
   keeps its role, stays private if it was private, and may not start owning its
   descendants. Packages in a `package_families` entry are held the same way.
+- A package with a role may drop it and become internal, which only narrows who
+  may import it. An internal package may not gain a role.
+- `roles` may not gain a role.
 - `stdlib_only` may not be turned off, and `standalone_modules` may not lose a
   module that still exists.
 - `composition_roots` may not gain a module.
@@ -278,9 +303,10 @@ committing with `--no-verify` may loosen the policy or the baseline. That includ
 a refactor that moves recorded debt to another key, such as renaming a module that
 has a `violations` entry or changing a package's role.
 
-New packages and new roles are free: carving a package out of another, or adding
-one with its code, needs no permission. Deleting a package's code frees its
-declaration.
+New packages are free: carving a package out of another, or adding one with its
+code, needs no permission. Deleting a package's code frees its declaration. New
+roles are not free: a role for each package would undo the same-role rule, and a
+package that needs partitioning nests internal packages instead.
 
 A commit binds only when its policy carries the same `version` as the working
 tree. A repository with no commits, a commit from before the policy first existed,
@@ -342,8 +368,9 @@ policy the check never read.
 `getattr(sys, "path")`, `site.addsitedir`, a `.pth` file, or `PYTHONPATH`, each of
 which also gives first-party code another import name.
 
-New roles are free, so same-role packages that must not import each other can be
-given a role each. The role table is short enough to review; nothing else stops it.
+A package that drops its role to become internal takes its anchor's role, and a
+package carved out of another may declare any existing role. Either changes which
+roles those modules may import; the ratchet does not hold it.
 
 ## Develop
 

@@ -16,10 +16,10 @@ allowed_dependencies = []
 name = "checker"
 root = "architecture_boundaries"
 role = "checker"
-public_modules = ["architecture_boundaries.api"]
+public = true
 
 [[packages]]
 name = "tests"
 root = "tests"
 role = "test"
-public_modules = []
+public = false

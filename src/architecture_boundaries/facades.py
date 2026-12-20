@@ -45,7 +45,7 @@ def read_facades(modules: dict[str, SourceModule], ownership: Ownership) -> tupl
     importable = importable_names(modules)
     exports: Exports = {}
     diagnostics: list[Diagnostic] = []
-    for name in sorted({public for package in ownership.packages for public in package.public_modules}):
+    for name in sorted({package.public_module for package in ownership.packages if package.public_module}):
         module = modules[name]
         try:
             tree = ast.parse(module.path.read_text(encoding="utf-8"))

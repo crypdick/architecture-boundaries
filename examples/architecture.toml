@@ -23,23 +23,29 @@ allowed_dependencies = ["core", "caller"]
 name = "namespace"
 root = "app"
 role = "core"
-public_modules = []
+public = false
 include_descendants = false
 
 [[packages]]
 name = "core"
 root = "app.core"
 role = "core"
-public_modules = ["app.core.api"]
+public = true
+
+# No role: an internal package. Only app.core and packages nested in it may import its api.
+[[packages]]
+name = "storage"
+root = "app.core.storage"
+public = true
 
 [[packages]]
 name = "cli"
 root = "app.cli"
 role = "caller"
-public_modules = []
+public = false
 
 [[packages]]
 name = "tests"
 root = "tests"
 role = "test"
-public_modules = []
+public = false

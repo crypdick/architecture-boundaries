@@ -10,8 +10,8 @@ from .diagnostics import Diagnostic
 if TYPE_CHECKING:
     from .discovery import SourceModule
     from .imports import ImportKind, ModuleImports
-    from .ownership import Ownership
-    from .policy import Package, Policy
+    from .ownership import Ownership, Package
+    from .policy import Policy
 
 Rule = Literal["visibility", "direction", "composition"]
 
@@ -69,6 +69,22 @@ def collect_dependencies(
     return dependencies, diagnostics
 
 
+def ancestor_imports(dependencies: list[Dependency]) -> list[Diagnostic]:
+    """Report a nested package importing a package that contains it; no baseline records one."""
+    return [
+        Diagnostic(
+            dependency.path,
+            dependency.line,
+            "architecture-ancestor-import",
+            f"{dependency.importer!r} ({dependency.source.root}) imports {dependency.imported!r} from "
+            f"{dependency.target.root!r}, a package it is nested in, via {dependency.kind}. To fix: "
+            "move what both need into a sibling internal package and import that package's api.",
+        )
+        for dependency in dependencies
+        if dependency.source != dependency.target and dependency.target in dependency.source.chain
+    ]
+
+
 def find_violations(dependencies: list[Dependency], policy: Policy) -> list[Violation]:
     return [
         Violation(dependency, rule)
@@ -107,9 +123,11 @@ def _broken_rules(dependency: Dependency, policy: Policy) -> list[Rule]:
     """Return the rules this import breaks unless its importer is a composition root."""
     rules: list[Rule] = []
     if dependency.source != dependency.target:
-        if dependency.imported not in dependency.target.public_modules:
+        source, target = dependency.source, dependency.target
+        if dependency.imported != target.public_module or not _in_scope(source, target):
             rules.append("visibility")
-        if dependency.target.role not in policy.roles[dependency.source.role].allowed:
+        # Inside one global package's tree the lifted package graph orders the packages, not roles.
+        if source.chain[-1] != target.chain[-1] and target.role not in policy.roles[source.role].allowed:
             rules.append("direction")
     # Exempt imports must not leak back out, so this holds inside a package too.
     if dependency.imported in policy.composition_roots:
@@ -117,17 +135,30 @@ def _broken_rules(dependency: Dependency, policy: Policy) -> list[Rule]:
     return rules
 
 
+def _in_scope(source: Package, target: Package) -> bool:
+    """Return whether ``target`` is global, or internal to a package ``source`` is or is nested in."""
+    return target.enclosing is None or target.enclosing in source.chain
+
+
 def describe(violation: Violation, policy: Policy) -> Diagnostic:
     dependency = violation.dependency
     source, target = dependency.source, dependency.target
     if violation.rule == "visibility":
-        public = ", ".join(sorted(target.public_modules)) or "(none)"
-        message = (
-            f"{dependency.importer!r} ({source.root}) imports private module {dependency.imported!r} "
-            f"from package {target.root!r} via {dependency.kind}; declared public modules: {public}. "
-            f"To fix: import the package's declared facade. For a multi-module package, expose names "
-            f"through {target.root}.api instead of making an implementation module public."
-        )
+        if dependency.imported == target.public_module and target.enclosing is not None:
+            message = (
+                f"{dependency.importer!r} ({source.root}) imports {dependency.imported!r} via "
+                f"{dependency.kind}, but package {target.root!r} is internal to "
+                f"{target.enclosing.root!r}: only that package and packages nested in it may import "
+                f"it. To fix: take what is needed from a package visible here, re-exported through "
+                f"its public module."
+            )
+        else:
+            message = (
+                f"{dependency.importer!r} ({source.root}) imports private module {dependency.imported!r} "
+                f"from package {target.root!r} via {dependency.kind}; public module: "
+                f"{target.public_module or '(none)'}. To fix: import the package's public module. "
+                f"For a multi-module package, expose names through {target.root}.api."
+            )
     elif violation.rule == "composition":
         message = (
             f"{dependency.importer!r} imports composition root {dependency.imported!r} via "

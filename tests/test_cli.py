@@ -69,28 +69,28 @@ allowed_dependencies = ["domain"]
 name = "root"
 root = "acme"
 role = "adapter"
-public_modules = []
+public = false
 include_descendants = false
 [[packages]]
 name = "entry"
 root = "acme.entry"
 role = "adapter"
-public_modules = []
+public = false
 [[packages]]
 name = "sibling"
 root = "acme.sibling"
 role = "adapter"
-public_modules = []
+public = false
 [[packages]]
 name = "domain"
 root = "acme.domain"
 role = "domain"
-public_modules = ["acme.domain.api"]
+public = true
 [[packages]]
 name = "adapter"
 root = "acme.adapter"
 role = "adapter"
-public_modules = ["acme.adapter.api"]
+public = true
 """
         )
 
@@ -293,9 +293,20 @@ reason = "Migrate caller with domain facade."
                 valid.replace("allowed_dependencies = []", 'allowed_dependencies = ["unknown"]'),
                 "roles.domain allows unknown role(s): unknown",
             ),
+            (valid.replace("public = true", 'public = "true"', 1), "packages[3].public must be a boolean"),
+            (valid.replace("public = true\n", "", 1), "packages[3] is missing field(s): public"),
             (
-                valid.replace('public_modules = ["acme.domain.api"]', 'public_modules = ["acme.other.api"]'),
-                "outside its root 'acme.domain'",
+                valid.replace("public = true", 'public_modules = ["acme.domain.api"]', 1),
+                "packages[3].public_modules is no longer a field; set public = true",
+            ),
+            (
+                valid
+                + '[[package_families]]\nname="x"\nroot_pattern="acme.*"\nrole="adapter"\npublic_modules=[]\n',
+                "package_families[0].public_modules is no longer a field; set public = true",
+            ),
+            (
+                valid + '[[package_families]]\nname="x"\nroot_pattern="acme.*"\npublic=false\n',
+                "package_families[0] is missing field(s): role",
             ),
             (
                 valid.replace("include_descendants = false", 'include_descendants = "false"'),
@@ -311,10 +322,8 @@ reason = "Migrate caller with domain facade."
         valid = self.policy
         for policy, fragment in (
             (
-                valid.replace(
-                    'public_modules = ["acme.domain.api"]', 'public_modules = ["acme.domain.absent"]'
-                ),
-                "package 'domain' exposes unknown module 'acme.domain.absent'",
+                valid.replace('root = "acme.adapter"', 'root = "acme.absent"'),
+                "package 'adapter' has unknown root module 'acme.absent'",
             ),
             (valid.replace('name = "domain"', 'name = "adapter"'), "duplicate package name 'adapter'"),
             (
@@ -328,21 +337,15 @@ reason = "Migrate caller with domain facade."
                 self.assertNotIn(str(self.root), output)
 
     def test_public_api_must_belong_to_declared_owner(self) -> None:
-        self.policy += (
-            '\n[[packages]]\nname="nested"\nroot="acme.domain.api"\nrole="domain"\npublic_modules=[]\n'
-        )
+        self.policy += '\n[[packages]]\nname="nested"\nroot="acme.domain.api"\nrole="domain"\npublic=false\n'
         self.assert_rejected("owned by another package")
 
-    def test_public_multi_module_package_must_expose_only_api(self) -> None:
-        self.policy = self.policy.replace(
-            'public_modules = ["acme.domain.api"]',
-            'public_modules = ["acme.domain.api", "acme.domain.internal"]',
-        )
-        self.assert_rejected("must expose exactly acme.domain.api")
-        self.policy = self.policy.replace(
-            'public_modules = ["acme.domain.api", "acme.domain.internal"]', 'public_modules = ["acme.domain"]'
-        )
-        self.assert_rejected("must expose exactly acme.domain.api")
+    def test_public_multi_module_package_exposes_exactly_api(self) -> None:
+        self.write("src/acme/adapter/api.py", "import acme.domain\n")
+        self.assert_rejected("architecture-visibility", "public module: acme.domain.api")
+        self.write("src/acme/adapter/api.py", "")
+        (self.root / "src/acme/domain/api.py").unlink()
+        self.assert_rejected("public multi-module package 'domain' has no facade module 'acme.domain.api'")
 
     def test_same_role_packages_are_strangers_and_no_role_may_allow_itself(self) -> None:
         self.write("src/acme/entry.py", "import acme.adapter.api\n")
@@ -492,7 +495,7 @@ reason = "Migrate caller with domain facade."
 
     def test_root_budget_counts_modules_not_statements_and_ratchets(self) -> None:
         self.configure("root_module_max_inbound_importers = 1")
-        self.policy += '\n[[packages]]\nname="shared"\nroot="acme.shared"\nrole="domain"\npublic_modules=["acme.shared"]\n'
+        self.policy += '\n[[packages]]\nname="shared"\nroot="acme.shared"\nrole="domain"\npublic=true\n'
         self.write("src/acme/shared.py", "__all__ = []\n")
         self.write("src/acme/entry.py", "import acme.shared\nimport acme.shared\n")
         self.assert_passes()
@@ -643,8 +646,8 @@ reason = "Migrate caller with domain facade."
 
     def test_every_public_module_is_a_contract(self) -> None:
         self.policy = self.policy.replace(
-            'root = "acme.sibling"\nrole = "adapter"\npublic_modules = []',
-            'root = "acme.sibling"\nrole = "domain"\npublic_modules = ["acme.sibling"]',
+            'root = "acme.sibling"\nrole = "adapter"\npublic = false',
+            'root = "acme.sibling"\nrole = "domain"\npublic = true',
         )
         # A private module needs no declaration; a single-module package's public root does.
         self.write("src/acme/domain/internal.py", "FIRST = 1\nSECOND = 2\n")
@@ -813,7 +816,7 @@ reason = "Migrate caller with domain facade."
             'exclude = ["vendored/**"]}',
             'exclude = ["vendored/**"]}, {path = "src/acme/vendored", module = ""}',
         )
-        self.policy += '\n[[packages]]\nname="tool"\nroot="tool"\nrole="domain"\npublic_modules=[]\n'
+        self.policy += '\n[[packages]]\nname="tool"\nroot="tool"\nrole="domain"\npublic=false\n'
         self.assert_passes()
 
     def test_loader_target_the_checker_cannot_read_needs_registration(self) -> None:
@@ -953,9 +956,9 @@ reason = "Migrate caller with domain facade."
             with self.subTest(finding=finding):
                 self.policy = loosened
                 self.assert_ratchet("architecture.toml", finding)
-        # A role that did not exist at the commit has no earlier dependencies to exceed.
+        # A role for each package would undo the rule that same-role peers are strangers.
         self.policy = committed + '\n[roles.extra]\nallowed_dependencies = ["domain"]\n'
-        self.assert_passes()
+        self.assert_ratchet("architecture.toml", "roles gained 'extra', which it did not hold at HEAD")
 
     def test_policy_may_always_tighten(self) -> None:
         tight = self.policy
@@ -991,7 +994,7 @@ reason = "Migrate caller with domain facade."
         self.commit()
         self.assert_passes()
         committed = self.policy
-        domain = 'role = "domain"\npublic_modules = ["acme.domain.api"]'
+        domain = 'role = "domain"\npublic = true'
         absorbed = committed.replace("include_descendants = false\n", "").replace(
             f'[[packages]]\nname = "domain"\nroot = "acme.domain"\n{domain}\n', ""
         )
@@ -1010,12 +1013,12 @@ reason = "Migrate caller with domain facade."
             ),
             (
                 committed.replace(domain, domain.replace('"domain"', '"adapter"', 1)),
-                ["package 'acme.domain' had role 'domain' at HEAD and now has 'adapter'"],
+                ["package 'acme.domain' had role 'domain' at HEAD and now has role 'adapter'"],
             ),
             (
                 committed.replace(
-                    'root = "acme.entry"\nrole = "adapter"\npublic_modules = []',
-                    'root = "acme.entry"\nrole = "adapter"\npublic_modules = ["acme.entry"]',
+                    'root = "acme.entry"\nrole = "adapter"\npublic = false',
+                    'root = "acme.entry"\nrole = "adapter"\npublic = true',
                 ),
                 ["package 'acme.entry' was private at HEAD and now exposes a public module"],
             ),
@@ -1035,8 +1038,8 @@ reason = "Migrate caller with domain facade."
         self.policy = committed.replace('{path = "src/acme", module = "acme"}', '{path = "src", module = ""}')
         self.assert_passes()
         # A package may be carved out of another, and may go when its code goes.
-        carved = '[[packages]]\nname = "carved"\nroot = "acme.adapter.internal"\nrole = "adapter"\npublic_modules = []\n'
-        gone = '[[packages]]\nname = "entry"\nroot = "acme.entry"\nrole = "adapter"\npublic_modules = []\n'
+        carved = '[[packages]]\nname = "carved"\nroot = "acme.adapter.internal"\nrole = "adapter"\npublic = false\n'
+        gone = '[[packages]]\nname = "entry"\nroot = "acme.entry"\nrole = "adapter"\npublic = false\n'
         (self.root / "src/acme/entry.py").unlink()
         self.policy = committed.replace(gone, carved)
         self.assert_passes()
@@ -1128,7 +1131,7 @@ reason = "Migrate caller with domain facade."
         importers = (
             '[[root_module_inbound_imports]]\npath="src/acme/shared.py"\ncount={}\nreason="Move inward."\n'
         )
-        self.policy += '\n[[packages]]\nname="shared"\nroot="acme.shared"\nrole="domain"\npublic_modules=["acme.shared"]\n'
+        self.policy += '\n[[packages]]\nname="shared"\nroot="acme.shared"\nrole="domain"\npublic=true\n'
         self.write("src/acme/shared.py", facade(1))
         for filename in ("entry", "sibling"):
             self.write(f"src/acme/{filename}.py", "import acme.shared\n")
@@ -1250,7 +1253,7 @@ allowed_dependencies = []
 name = "pkg"
 root = "pkg"
 role = "core"
-public_modules = []
+public = false
 """
         nested = self.root / "nested"
         self.write("nested/src/pkg/__init__.py", "")
@@ -1431,7 +1434,7 @@ public_modules = []
                 self.policy = self.policy.replace(f"api_max_exports = {value}", "api_max_exports = 1")
 
     def test_one_level_families_do_not_expose_internal_descendants(self) -> None:
-        self.policy += '\n[[package_families]]\nname="plugins"\nroot_pattern="acme.plugins.*"\nrole="adapter"\npublic_modules=["{root}.api"]\n'
+        self.policy += '\n[[package_families]]\nname="plugins"\nroot_pattern="acme.plugins.*"\nrole="adapter"\npublic=true\n'
         for filename in ("__init__", "api", "internal", "nested/__init__"):
             self.write(f"src/acme/plugins/example/{filename}.py", "")
         self.assert_passes()
@@ -1442,17 +1445,180 @@ public_modules = []
         self.policy = self.policy.replace('root_pattern="acme.plugins.*"', 'root_pattern="acme.plugins.**"')
         self.assert_rejected("architecture configuration")
 
+    def nest(self) -> None:
+        """Partition ``acme.domain`` into ``store`` and ``rules``, with ``index`` nested inside ``store``."""
+        for filename in (
+            "store/__init__",
+            "store/api",
+            "store/internal",
+            "store/index/__init__",
+            "store/index/api",
+            "store/index/deep",
+            "rules/__init__",
+            "rules/api",
+        ):
+            self.write(f"src/acme/domain/{filename}.py", "")
+        for name in ("store", "rules", "store.index"):
+            self.policy += f'[[packages]]\nname = "{name}"\nroot = "acme.domain.{name}"\npublic = true\n'
+
+    def test_internal_api_is_visible_only_inside_its_enclosing_package(self) -> None:
+        self.nest()
+        # The enclosing package and a sibling, which shares its role, may both import the api.
+        self.write("src/acme/domain/internal.py", "import acme.domain.store.api\n")
+        self.write("src/acme/domain/rules/api.py", "import acme.domain.store.api\n")
+        self.write("src/acme/domain/store/internal.py", "import acme.domain.store.index.api\n")
+        self.assert_passes()
+        # So may a package nested any depth below a sibling.
+        self.write("src/acme/domain/rules/api.py", "")
+        self.write("src/acme/domain/store/index/deep.py", "import acme.domain.rules.api\n")
+        self.assert_passes()
+        # Nothing outside the enclosing package may, though its role allows the dependency.
+        self.write("src/acme/adapter/api.py", "import acme.domain.store.api\n")
+        output = self.assert_rejected("src/acme/adapter/api.py:1: architecture-visibility:")
+        self.assertIn("package 'acme.domain.store' is internal to 'acme.domain'", output)
+        self.assertNotIn("architecture-direction", output)
+        self.write("src/acme/adapter/api.py", "")
+        # A package sees one level down: what a nested package nests is hidden from it.
+        self.write("src/acme/domain/internal.py", "import acme.domain.store.index.api\n")
+        output = self.assert_rejected("src/acme/domain/internal.py:1: architecture-visibility:")
+        self.assertIn("is internal to 'acme.domain.store'", output)
+        self.write("src/acme/domain/internal.py", "import acme.domain.store.internal\n")
+        self.assert_rejected("imports private module 'acme.domain.store.internal'")
+        self.write("src/acme/domain/internal.py", "")
+        # A composition root assembles internal packages like any other.
+        self.configure('composition_roots = ["acme.entry"]')
+        self.write("src/acme/entry.py", "import acme.domain.store.index.deep\n")
+        self.assert_passes()
+
+    def test_nested_package_may_not_import_a_package_it_is_nested_in(self) -> None:
+        self.nest()
+        for target in ("acme.domain.api", "acme.domain.store.api"):
+            with self.subTest(target=target):
+                self.write("src/acme/domain/store/index/deep.py", f"import {target}\n")
+                output = self.assert_rejected(
+                    "src/acme/domain/store/index/deep.py:1: architecture-ancestor-import:"
+                )
+                self.assertNotIn("architecture-visibility", output)
+        self.write("src/acme/domain/store/index/deep.py", "import acme.domain.internal\n")
+        self.assert_rejected("architecture-ancestor-import", "architecture-visibility")
+        # The rule orders packages, so a composition root answers to it as to package cycles.
+        self.configure('composition_roots = ["acme.domain.store.index.deep"]')
+        self.assert_rejected("architecture-ancestor-import")
+
+    def test_internal_package_has_the_role_of_its_anchor(self) -> None:
+        self.nest()
+        for filename in ("__init__", "api"):
+            self.write(f"src/acme/adapter/http/{filename}.py", "")
+        self.policy += '[[packages]]\nname = "http"\nroot = "acme.adapter.http"\npublic = true\n'
+        self.write("src/acme/adapter/http/api.py", "import acme.domain.api\n")
+        self.assert_passes()
+        self.write("src/acme/adapter/http/api.py", "import acme.sibling\n")
+        self.assert_rejected("'acme.adapter.http.api' (adapter) imports 'acme.sibling' (adapter)")
+        self.write("src/acme/adapter/http/api.py", "")
+        self.write("src/acme/domain/store/index/deep.py", "import acme.adapter.api\n")
+        output = self.assert_rejected("src/acme/domain/store/index/deep.py:1: architecture-direction:")
+        self.assertIn("'acme.domain.store.index.deep' (domain) imports 'acme.adapter.api' (adapter)", output)
+        # Recorded debt is keyed by that role too.
+        self.write(
+            "architecture-baseline.toml",
+            VERSION
+            + '\n[[violations]]\nimporter = "acme.domain.store.index.deep"\nimporter_role = "domain"\n'
+            'target_role = "adapter"\nrule = "direction"\nkind = "runtime-import"\ncount = 1\n'
+            'imports = ["acme.adapter.api"]\nreason = "Invert this dependency."\n',
+        )
+        self.assert_passes()
+
+    def test_package_cycles_are_found_at_every_level_of_nesting(self) -> None:
+        self.nest()
+        # index is nested in store, so its import is store's: neither store nor rules imports the other back.
+        self.write("src/acme/domain/store/index/deep.py", "import acme.domain.rules.api\n")
+        self.write("src/acme/domain/rules/api.py", "import acme.domain.store.api\n")
+        self.assert_rejected(
+            "architecture-package-cycle: acme.domain.rules -> acme.domain.store -> acme.domain.rules"
+        )
+        # An import leaving the global package is that package's.
+        self.write("src/acme/domain/rules/api.py", "")
+        self.write("src/acme/domain/store/index/deep.py", "import acme.adapter.api\n")
+        self.write("src/acme/adapter/api.py", "import acme.domain.api\n")
+        self.assert_rejected("architecture-package-cycle: acme.adapter -> acme.domain -> acme.adapter")
+
+    def test_internal_package_is_a_directory_nested_in_a_declared_package(self) -> None:
+        valid = self.policy
+        self.policy += '[[packages]]\nname = "one"\nroot = "acme.domain.internal"\npublic = false\n'
+        self.assert_rejected(
+            "internal package 'one' must be a directory with __init__.py, "
+            "not the single file 'acme.domain.internal'"
+        )
+        # The namespace package owns no descendants, so nothing encloses a package below it.
+        self.write("src/acme/plugins/__init__.py", "")
+        self.policy = valid + '[[packages]]\nname = "plugins"\nroot = "acme.plugins"\npublic = false\n'
+        self.assert_rejected("internal package 'plugins' has no role and no enclosing package")
+
+    def test_budgets_and_the_contract_hold_for_internal_packages(self) -> None:
+        self.nest()
+        # Each nested package is counted alone: together these would be over the limit.
+        self.configure("package_max_lines = 500")
+        self.write("src/acme/domain/internal.py", code(400))
+        self.write("src/acme/domain/store/internal.py", code(400))
+        self.assert_passes()
+        self.write("src/acme/domain/store/internal.py", code(499))
+        self.assert_rejected("package 'acme.domain.store' has 501 code lines; limit is 500")
+        self.write("src/acme/domain/store/internal.py", "")
+        self.write(
+            "src/acme/domain/store/api.py", "from .internal import Hidden, Shown\n__all__ = ['Shown']\n"
+        )
+        self.write("src/acme/domain/rules/api.py", "from acme.domain.store.api import Hidden\n")
+        self.assert_rejected("src/acme/domain/rules/api.py:1: architecture-api-contract:")
+        self.policy = self.policy.replace("api_max_exports = 50", "api_max_exports = 1")
+        self.write("src/acme/domain/store/api.py", facade(2))
+        self.assert_rejected("src/acme/domain/store/api.py:")
+
+    def test_internal_package_may_not_become_global(self) -> None:
+        self.nest()
+        internal = 'root = "acme.domain.store"\npublic = true\n'
+        roled = 'root = "acme.domain.store"\nrole = "adapter"\npublic = true\n'
+        self.policy = self.policy.replace(internal, roled)
+        self.commit()
+        self.assert_passes()
+        # Nesting narrows who may import a package, so it is the way to migrate one.
+        self.policy = self.policy.replace(roled, internal)
+        self.assert_passes()
+        self.commit()
+        for role in ("adapter", "domain"):
+            with self.subTest(role=role):
+                self.policy = self.policy.replace(internal, roled.replace("adapter", role))
+                self.assert_ratchet(
+                    "architecture.toml",
+                    f"package 'acme.domain.store' was internal at HEAD and now has role {role!r}",
+                )
+                self.policy = self.policy.replace(roled.replace("adapter", role), internal)
+        self.policy = self.policy.replace(
+            'root = "acme.domain.rules"\npublic = true', 'root = "acme.domain.rules"\npublic = false'
+        )
+        self.commit()
+        self.policy = self.policy.replace(
+            'root = "acme.domain.rules"\npublic = false', 'root = "acme.domain.rules"\npublic = true'
+        )
+        self.assert_ratchet(
+            "architecture.toml",
+            "package 'acme.domain.rules' was private at HEAD and now exposes a public module",
+        )
+
     def test_documented_starter_passes_and_rejects_a_private_import(self) -> None:
         # The starter names its own tree; the shared fixture's would be unaccounted for.
         shutil.rmtree(self.root / "src/acme")
-        for filename in ("app/__init__", "app/cli", "app/core/__init__", "app/core/api", "app/core/internal"):
-            self.write(f"src/{filename}.py", "")
+        for filename in ("__init__", "cli", "core/__init__", "core/api", "core/internal"):
+            self.write(f"src/app/{filename}.py", "")
+        for filename in ("__init__", "api"):
+            self.write(f"src/app/core/storage/{filename}.py", "")
         self.write("tests/__init__.py", "")
         self.write("src/app/cli.py", "import app.core.internal\n")
         self.policy = (REPO / "examples/architecture.toml").read_text(encoding="utf-8")
         self.assert_passes()
         self.write("tests/test_contract.py", "import app.core.internal\n")
         self.assert_rejected("architecture-visibility")
+        self.write("tests/test_contract.py", "import app.core.storage.api\n")
+        self.assert_rejected("architecture-visibility", "is internal to 'app.core'")
 
 
 if __name__ == "__main__":
