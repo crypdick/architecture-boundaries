@@ -97,6 +97,16 @@ def check_contracts(
             diagnostics.append(
                 Diagnostic(modules[importer].path.as_posix(), use.line, "architecture-api-contract", message)
             )
+    # One module held by an exported class, container, or function would carry every name in it.
+    for public in exports.keys() & imports.keys():
+        for line, held in imports[public].module_values:
+            message = (
+                f"public module {public!r} uses the module {held!r} as a value "
+                "-- a public module may only read attributes of a module, never pass, store, or return it"
+            )
+            diagnostics.append(
+                Diagnostic(modules[public].path.as_posix(), line, "architecture-api-module", message)
+            )
     return diagnostics, exempt
 
 

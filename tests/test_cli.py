@@ -609,6 +609,38 @@ reason = "Migrate caller with domain facade."
         )
         self.assert_passes()
 
+    def test_public_module_may_not_use_a_module_as_a_value(self) -> None:
+        held = "from acme.domain import internal as _internal\n"
+        for source in (
+            held + "impl = (_internal,)\n",
+            held + "impl = {'core': _internal}\n",
+            held + "impl = vars(_internal)\n",
+            held + "class impl:\n    core = _internal\n",
+            held + "def impl(core=_internal): ...\n",
+            held + "def impl():\n    return _internal\n",
+            "def impl():\n    from . import internal\n    return internal\n",
+            "import acme.domain.internal\nimpl = [acme.domain.internal]\n",
+            "import acme\nimpl = [acme.domain]\n",
+            'import importlib\nimpl = (importlib.import_module("acme.domain.internal"),)\n',
+            'impl = [__import__("acme.domain.internal")]\n',
+        ):
+            with self.subTest(source=source):
+                self.write("src/acme/domain/api.py", source + "__all__ = ['impl']\n")
+                line = source.count("\n")
+                output = self.assert_rejected(f"src/acme/domain/api.py:{line}: architecture-api-module:")
+                self.assertNotIn("architecture-api-all", output)
+        # Reading an attribute of a module is how a facade re-exports, and private modules are not held to this.
+        self.write(
+            "src/acme/domain/api.py",
+            "import importlib\nimport acme.domain.internal\nfrom . import internal\n"
+            "first = internal.first\nsecond = acme.domain.internal.second\n"
+            'third = importlib.import_module("acme.domain.internal").third\n'
+            "def fourth():\n    return internal.fourth()\n"
+            "__all__ = ['first', 'second', 'third', 'fourth']\n",
+        )
+        self.write("src/acme/adapter/internal.py", "from . import api\nheld = (api,)\n")
+        self.assert_passes()
+
     def test_every_public_module_is_a_contract(self) -> None:
         self.policy = self.policy.replace(
             'root = "acme.sibling"\nrole = "adapter"\npublic_modules = []',
@@ -826,6 +858,35 @@ reason = "Migrate caller with domain facade."
             'import importlib\nimport pkgutil\nimportlib.import_module("acme.domain.api")\n'
             'importlib.import_module(".api", "acme.domain")\npkgutil.resolve_name("acme.domain.api:Contract")\n'
             'pkgutil.resolve_name("json:loads")\n',
+        )
+        self.assert_passes()
+        self.policy = original + register
+        self.assert_rejected("src/acme/adapter/internal.py: architecture-stale:")
+
+    def test_touching_the_import_path_needs_registration(self) -> None:
+        register = '\n[dynamic_loading]\n"acme.adapter.internal" = "Adds the vendored plugin directory."\n'
+        original = self.policy
+        for source in (
+            'import sys\nsys.path.insert(0, "src/acme")\n',
+            'import sys\nsys.path.append("src/acme")\n',
+            'import sys\nsys.path.extend(["src/acme"])\n',
+            'import sys\nsys.path += ["src/acme"]\n',
+            'import sys\nsys.path = ["src/acme"]\n',
+            'import sys\nsys.path[0:0] = ["src/acme"]\n',
+            'from sys import path\npath.insert(0, "src/acme")\n',
+            'from sys import path as held\nheld += ["src/acme"]\n',
+            "import sys as system\nheld = system.path\n",
+        ):
+            with self.subTest(source=source):
+                self.write("src/acme/adapter/internal.py", source)
+                output = self.assert_rejected("src/acme/adapter/internal.py:2: architecture-dynamic:")
+                self.assertIn("second import name", output)
+                self.policy = original + register
+                self.assert_passes()
+                self.policy = original
+        self.write(
+            "src/acme/adapter/internal.py",
+            'import sys\nfrom os import path\nsys.path_hooks\nsys.argv\npath.join("src", "acme")\n',
         )
         self.assert_passes()
         self.policy = original + register
