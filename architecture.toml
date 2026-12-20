@@ -1,4 +1,4 @@
-version = 5
+version = 6
 # The checker checks itself: one stdlib-only package behind its api facade.
 source_roots = [
   {path = "src/architecture_boundaries", module = "architecture_boundaries"},
