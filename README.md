@@ -35,14 +35,14 @@ Add the hook to `prek.toml`, pinned to a release tag:
 ```toml
 [[repos]]
 repo = "https://github.com/crypdick/architecture-boundaries"
-rev = "v4.1.0"
+rev = "v5.0.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
 
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+https://github.com/crypdick/architecture-boundaries@v4.1.0" architecture-boundaries
+uvx --from "git+https://github.com/crypdick/architecture-boundaries@v5.0.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
@@ -180,7 +180,7 @@ multiset: repeat a target for repeated occurrences. New targets, growth, and
 stale or reduced entries fail. Changing either role invalidates the entry.
 
 ```toml
-version = 4 # the checker's major version, as in the policy
+version = 5 # the checker's major version, as in the policy
 
 [[violations]]
 importer = "app.adapter.api"
