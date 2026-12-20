@@ -144,7 +144,7 @@ def describe(violation: Violation, policy: Policy) -> Diagnostic:
     dependency = violation.dependency
     source, target = dependency.source, dependency.target
     if violation.rule == "visibility":
-        if dependency.imported == target.public_module and target.enclosing is not None:
+        if target.enclosing is not None and not _in_scope(source, target):
             message = (
                 f"{dependency.importer!r} ({source.root}) imports {dependency.imported!r} via "
                 f"{dependency.kind}, but package {target.root!r} is internal to "

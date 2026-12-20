@@ -112,8 +112,7 @@ These are rules, not options.
 - **Nothing imports upward.** A package may not import any module of a package it
   is nested in, facade included. Shared code moves into a sibling internal
   package. No baseline records one, and composition roots are not exempt.
-- **Internal packages are directories.** One internal package per file would be a
-  free way past the line budget.
+- **Internal packages are directories.** A single file cannot be one.
 - **`TYPE_CHECKING` imports count.** Both gates apply; the kind only labels the finding.
 - **Attribute access is an import.** `import app.core.api` then `app.core.internal.x`
   depends on `app.core.internal`: both gates apply, as kind `attribute-access`.
@@ -273,11 +272,12 @@ after the branch forked. Relative to each commit:
   one level up or down, such as `src/app` as `app` and `src` as a flat root, is
   not a change.
 - A package declared at the commit stays declared while its root module exists,
-  keeps its role, stays private if it was private, and may not start owning its
-  descendants. Packages in a `package_families` entry are held the same way.
-- A package with a role may drop it and become internal, which only narrows who
-  may import it, unless its anchor's role may depend on a role its own could not.
-  Its own former role does not count. An internal package may not gain a role.
+  keeps its role, stays private if it was private, and keeps `include_descendants`
+  as it was. Packages in a `package_families` entry are held the same way.
+- A package with a role may not become internal, and an internal package may not
+  gain a role or change the package it is nested in. Inside one global package no
+  role gate applies, so nesting an existing package loosens as surely as widening
+  it does. New internal packages are carved, not converted.
 - `roles` may not gain a role.
 - `stdlib_only` may not be turned off, and `standalone_modules` may not lose a
   module that still exists.
@@ -294,7 +294,9 @@ after the branch forked. Relative to each commit:
   held, not each ceiling, so renaming or splitting an oversized package passes:
   its debt moves with the code. Each part of a split rounds up on its own, so the
   total may rise by 500 for each entry the baseline gains, and must fall by 500
-  for each it loses, so merging the parts back gains nothing.
+  for each it loses, so merging the parts back gains nothing. A package that
+  shrinks under the limit passes on its ceiling less the lines it still holds, so
+  trimming one package to the limit frees nothing for another.
 
 Tightening is free: remove entries, lower counts, lower budgets. An optional budget
 that was unset at the commit may be switched on with the debt it finds. A lowered budget
@@ -372,6 +374,11 @@ which also gives first-party code another import name.
 
 A package carved out of another may declare any existing role, which changes
 which roles its modules may import; the ratchet does not hold it.
+
+Nothing tells a sensible partition from a mechanical one. Moving `part.py` to
+`part/__init__.py` keeps its import name and makes it a directory, so one internal
+package per file passes the line budget wherever the files form no cycle, declare
+`__all__`, and import nothing from the package they are nested in.
 
 ## Develop
 

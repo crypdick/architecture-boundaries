@@ -1008,7 +1008,7 @@ reason = "Migrate caller with domain facade."
                 absorbed,
                 [
                     "package root 'acme.domain' was declared at HEAD and is not now",
-                    "package 'acme' now owns its descendants, which it did not at HEAD",
+                    "package 'acme' now owns its descendants, unlike at HEAD",
                 ],
             ),
             (
@@ -1341,9 +1341,15 @@ public = false
         self.write("src/acme/adapter/internal.py", code(999))
         self.package_lines(domain=1500, adapter=1500)
         self.assert_rejected("package-line ceilings total 3000, above the 2000 allowed by HEAD")
-        # Moving code moves its debt: the total did not rise, so a rename passes.
+        # A package that shrinks under the limit does not hand its ceiling to another.
         self.write("src/acme/domain/internal.py", "")
         self.package_lines(adapter=1500)
+        self.assert_rejected("package-line ceilings total 1500, above the 1498 allowed by HEAD")
+        # A package that is gone does: the code moved, so its debt moved with it.
+        shutil.rmtree(self.root / "src/acme/domain")
+        domain = '[[packages]]\nname = "domain"\nroot = "acme.domain"\nrole = "domain"\npublic = true\n'
+        self.assertIn(domain, self.policy)
+        self.policy = self.policy.replace(domain, "")
         self.assert_passes()
         # A lowered limit may bring in packages that were legal before, at no more than the old limit.
         self.policy = self.policy.replace("package_max_lines = 1000", "package_max_lines = 500")
@@ -1580,10 +1586,14 @@ public = false
         self.policy = self.policy.replace(internal, roled)
         self.commit()
         self.assert_passes()
-        # Nesting narrows who may import a package, so it is the way to migrate one.
+        # Inside one global package no role gate applies, so dropping a role is not a tightening.
         self.policy = self.policy.replace(roled, internal)
-        self.assert_passes()
+        self.assert_ratchet(
+            "architecture.toml", "package 'acme.domain.store' had role 'adapter' at HEAD and is now internal"
+        )
+        self.git("commit", "--quiet", "--all", "--no-verify", "-m", "x")
         self.commit()
+        self.assert_passes()
         for role in ("adapter", "domain"):
             with self.subTest(role=role):
                 self.policy = self.policy.replace(internal, roled.replace("adapter", role))
@@ -1604,20 +1614,36 @@ public = false
             "package 'acme.domain.rules' was private at HEAD and now exposes a public module",
         )
 
-    def test_becoming_internal_may_not_widen_what_a_package_imports(self) -> None:
-        for filename in ("__init__", "api"):
-            self.write(f"src/acme/adapter/sub/{filename}.py", "")
-        roled = '[[packages]]\nname = "sub"\nroot = "acme.adapter.sub"\nrole = "plugin"\npublic = true\n'
-        self.policy += f"[roles.plugin]\nallowed_dependencies = []\n{roled}"
+    def test_internal_package_stays_where_it_is_nested(self) -> None:
+        self.nest()
         self.commit()
         self.assert_passes()
-        # The adapter role may depend on domain; the plugin role could not.
-        self.policy = self.policy.replace(roled, roled.replace('role = "plugin"\n', ""))
-        self.assert_ratchet(
-            "architecture.toml",
-            "package 'acme.adapter.sub' had role 'plugin' at HEAD and as an internal package takes "
-            "role 'adapter', which may also depend on domain",
+        committed = self.policy
+        store = 'root = "acme.domain.store"\npublic = true\n'
+        # Giving up its descendants would hand index to domain, where rules could import it.
+        self.policy = committed.replace(store, store + "include_descendants = false\n")
+        output = self.assert_rejected("architecture.toml: architecture-ratchet:")
+        self.assertIn("package 'acme.domain.store' no longer owns its descendants, unlike at HEAD", output)
+        self.assertIn(
+            "internal package 'acme.domain.store.index' was nested in 'acme.domain.store' at HEAD "
+            "and is now nested in 'acme.domain'",
+            output,
         )
+
+    def test_carved_package_passes_its_ceiling_to_its_parts(self) -> None:
+        self.configure("package_max_lines = 500")
+        self.write("src/acme/domain/internal.py", code(1198))
+        self.package_lines(domain=1500)
+        self.commit()
+        self.assert_passes()
+        # 700 lines move into an internal package; the parent, now under the limit, needs no entry.
+        self.write("src/acme/domain/internal.py", code(400))
+        self.write("src/acme/domain/part/__init__.py", "")
+        self.write("src/acme/domain/part/api.py", "")
+        self.write("src/acme/domain/part/internal.py", code(698))
+        self.policy += '[[packages]]\nname = "part"\nroot = "acme.domain.part"\npublic = true\n'
+        self.package_lines(**{"domain.part": 1000})
+        self.assert_passes()
 
     def test_merging_a_split_package_back_gives_up_its_step(self) -> None:
         self.configure("package_max_lines = 500")
@@ -1626,11 +1652,19 @@ public = false
         self.package_lines(domain=1000, adapter=1000)
         self.commit()
         self.assert_passes()
-        # 2,000 lines in one package again: the two ceilings held 2,000, one entry fewer holds 1,500.
+        # 2,000 lines in one package again: one entry fewer holds one step less.
         self.write("src/acme/domain/internal.py", code(1996))
         self.write("src/acme/adapter/internal.py", "")
         self.package_lines(domain=2000)
+        self.assert_rejected("package-line ceilings total 2000, above the 1498 allowed by HEAD")
+        # With the other package gone, its ceiling moves over, less the step the split gained.
+        shutil.rmtree(self.root / "src/acme/adapter")
+        adapter = '[[packages]]\nname = "adapter"\nroot = "acme.adapter"\nrole = "adapter"\npublic = true\n'
+        self.policy = self.policy.replace(adapter, "")
         self.assert_rejected("package-line ceilings total 2000, above the 1500 allowed by HEAD")
+        self.write("src/acme/domain/internal.py", code(1498))
+        self.package_lines(domain=1500)
+        self.assert_passes()
 
     def test_documented_starter_passes_and_rejects_a_private_import(self) -> None:
         # The starter names its own tree; the shared fixture's would be unaccounted for.
