@@ -1,0 +1,4 @@
+interface:
+  display_name: "Split Packages"
+  short_description: "Split oversized packages along real boundaries"
+  default_prompt: "Use the split-packages skill to plan or implement a cohesive package split."

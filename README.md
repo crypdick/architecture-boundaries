@@ -60,6 +60,30 @@ Start from [examples/architecture.toml](examples/architecture.toml). Fix
 classification errors first, then record reviewed debt in a baseline. No command
 generates a baseline: every exception is written and justified by hand.
 
+### Agent skill
+
+The optional [split-packages skill](plugin/skills/split-packages/SKILL.md) helps
+agents choose cohesive boundaries, untangle imports, and ratchet down package
+budgets. Installing it does not install or upgrade the checker or its Git hook.
+
+In Codex:
+
+```sh
+codex plugin marketplace add crypdick/architecture-boundaries
+codex plugin add architecture-boundaries@architecture-boundaries
+```
+
+In Claude Code:
+
+```text
+/plugin marketplace add crypdick/architecture-boundaries
+/plugin install architecture-boundaries@architecture-boundaries
+```
+
+Then ask your agent to use `architecture-boundaries:split-packages` to recommend
+a cut or carry out an approved split. It uses the checker version pinned by the
+repository you are refactoring.
+
 ## Opinions
 
 These are rules, not options.

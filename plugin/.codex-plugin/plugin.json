@@ -1,0 +1,14 @@
+{
+  "name": "architecture-boundaries",
+  "version": "0.1.0",
+  "description": "Split oversized packages along cohesive boundaries without weakening import rules or budgets.",
+  "author": {
+    "name": "Ricardo Decal"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Architecture Boundaries",
+    "shortDescription": "Split packages and untangle imports",
+    "category": "Coding"
+  }
+}

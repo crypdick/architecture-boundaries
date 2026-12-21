@@ -1,0 +1,15 @@
+{
+  "name": "architecture-boundaries",
+  "owner": {
+    "name": "Ricardo Decal"
+  },
+  "metadata": {
+    "description": "Skills for refactoring architecture boundaries."
+  },
+  "plugins": [
+    {
+      "name": "architecture-boundaries",
+      "source": "./plugin"
+    }
+  ]
+}
