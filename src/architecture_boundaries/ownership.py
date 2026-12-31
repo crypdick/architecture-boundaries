@@ -40,6 +40,8 @@ class Ownership:
     packages: tuple[Package, ...]
     owners: dict[str, Package]
     """Owning package of each owned module. Complete once resolution reports no findings."""
+    internal_edges: frozenset[tuple[str, str]]
+    """Allowed dependencies between sibling internal packages, as pairs of package roots."""
 
 
 def resolve_ownership(policy: Policy, modules: dict[str, SourceModule]) -> tuple[Ownership, list[Diagnostic]]:
@@ -102,7 +104,8 @@ def resolve_ownership(policy: Policy, modules: dict[str, SourceModule]) -> tuple
         if any(name == package.public_module for package in packages)
     )
 
-    diagnostics = [finding(message) for message in messages]
+    edges, edge_errors = _internal_edges(declared, resolved)
+    diagnostics = [finding(message) for message in messages + edge_errors]
     diagnostics.extend(
         Diagnostic(
             module.path.as_posix(),
@@ -113,7 +116,28 @@ def resolve_ownership(policy: Policy, modules: dict[str, SourceModule]) -> tuple
         for module in modules.values()
         if module.name not in owners
     )
-    return Ownership(tuple(packages), owners), diagnostics
+    return Ownership(tuple(packages), owners, edges), diagnostics
+
+
+def _internal_edges(
+    declared: list[DeclaredPackage], resolved: dict[str, Package]
+) -> tuple[frozenset[tuple[str, str]], list[str]]:
+    """Resolve package names only after ownership has established which packages are siblings."""
+    by_name = {package.name: package for package in resolved.values()}
+    edges = set()
+    errors = []
+    for entry in declared:
+        for name in sorted(entry.allowed):
+            target = by_name.get(name)
+            if name == entry.name:
+                errors.append(f"internal package {entry.name!r} must not allow itself")
+            elif target is None:
+                errors.append(f"internal package {entry.name!r} allows unknown package {name!r}")
+            elif target.enclosing is None or target.enclosing != resolved[entry.root].enclosing:
+                errors.append(f"internal package {entry.name!r} allows {name!r}, which is not a sibling")
+            else:
+                edges.add((entry.root, target.root))
+    return frozenset(edges), errors
 
 
 def _declared_packages(

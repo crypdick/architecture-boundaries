@@ -9,7 +9,7 @@ from pathlib import Path
 from .baseline import load_baseline, unrecorded_violations
 from .boundaries import ancestor_imports, collect_dependencies, find_violations, stale_composition_roots
 from .budgets import check_inbound_budgets
-from .cycles import package_cycles, role_cycles
+from .cycles import check_package_graph, policy_cycles
 from .diagnostics import ConfigError, Diagnostic
 from .discovery import check_aliases, check_unchecked, check_unchecked_imports, discover_modules
 from .facades import check_api_widths, check_contracts, check_star_imports, read_facades
@@ -39,7 +39,7 @@ def check_architecture(
     policy = load_policy(root, policy_path)
     modules = discover_modules(policy)
     ownership, diagnostics = resolve_ownership(policy, modules)
-    diagnostics.extend(role_cycles(policy))
+    diagnostics.extend(policy_cycles(policy))
     # Import checks assume every module has an owner, so policy findings are reported alone.
     if not diagnostics:
         baseline = load_baseline(baseline_path)
@@ -49,7 +49,7 @@ def check_architecture(
         diagnostics.extend(check_import_limits(policy, modules, imports))
         dependencies, unresolved = collect_dependencies(modules, imports, ownership)
         diagnostics.extend(unresolved)
-        diagnostics.extend(package_cycles(policy, dependencies))
+        diagnostics.extend(check_package_graph(policy, ownership, dependencies))
         diagnostics.extend(ancestor_imports(dependencies))
         diagnostics.extend(unrecorded_violations(find_violations(dependencies, policy), baseline, policy))
         diagnostics.extend(check_inbound_budgets(policy, modules, dependencies, baseline))

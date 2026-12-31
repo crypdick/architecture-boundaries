@@ -126,7 +126,7 @@ def _broken_rules(dependency: Dependency, policy: Policy) -> list[Rule]:
         source, target = dependency.source, dependency.target
         if dependency.imported != target.public_module or not _in_scope(source, target):
             rules.append("visibility")
-        # Inside one global package's tree the lifted package graph orders the packages, not roles.
+        # Inside one global package's tree, sibling grants govern direction instead of roles.
         if source.chain[-1] != target.chain[-1] and target.role not in policy.roles[source.role].allowed:
             rules.append("direction")
     # Exempt imports must not leak back out, so this holds inside a package too.

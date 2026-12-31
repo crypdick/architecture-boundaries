@@ -231,6 +231,11 @@ def _redrawn_packages(then: _State, modules: dict[str, SourceModule], ownership:
     """Hold each package the commit declared: still declared, same role, same place, no wider."""
     declared = {package.root: package for package in ownership.packages}
     before = _packages(then.policy, modules)
+    # A new extraction can import or be imported by a sibling. Hold every existing pair
+    # by root, not by the editable package names used in allowed_dependencies.
+    for source, target in sorted(ownership.internal_edges - _committed_edges(then.policy)):
+        if source in before and target in before:
+            yield f"internal package {source!r} gained dependency {target!r} since {then.label}"
     for root, (role, public, owned_descendants) in sorted(before.items()):
         # A package may go when its code goes.
         if root not in modules:
@@ -259,6 +264,23 @@ def _redrawn_packages(then: _State, modules: dict[str, SourceModule], ownership:
         if package.include_descendants != owned_descendants:
             change = "now owns" if package.include_descendants else "no longer owns"
             yield f"package {root!r} {change} its descendants, unlike at {then.label}"
+
+
+def _committed_edges(policy: dict[str, Any]) -> set[tuple[str, str]]:
+    """Resolve each grant using the names that were in force at that commit."""
+    entries = _tables(policy.get("packages"))
+    roots = {
+        entry["name"]: entry["root"]
+        for entry in entries
+        if isinstance(entry.get("name"), str) and isinstance(entry.get("root"), str)
+    }
+    return {
+        (entry["root"], roots[target])
+        for entry in entries
+        if isinstance(entry.get("root"), str)
+        for target in _strings(entry.get("allowed_dependencies"))
+        if target in roots
+    }
 
 
 def _enclosing(root: str, packages: dict[str, tuple[object, bool, bool]]) -> str | None:
