@@ -1,4 +1,4 @@
-version = 8
+version = 9
 # The checker checks itself: one stdlib-only package behind its api facade.
 source_roots = [
   {path = "src/architecture_boundaries", module = "architecture_boundaries"},
@@ -6,6 +6,12 @@ source_roots = [
 ]
 stdlib_only = true
 api_max_exports = 8
+
+[external_exports]
+"architecture_boundaries.api.main" = "Console script entry point in pyproject.toml."
+"architecture_boundaries.api.check_architecture" = "Library entry point for callers embedding the checker."
+"architecture_boundaries.api.Diagnostic" = "Result type returned to library callers by check_architecture."
+"architecture_boundaries.api.ConfigError" = "Configuration exception raised to library callers by check_architecture."
 
 [roles.checker]
 allowed_dependencies = []

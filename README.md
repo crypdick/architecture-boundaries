@@ -36,14 +36,14 @@ Add the hook to `prek.toml`, pinned to a release tag:
 ```toml
 [[repos]]
 repo = "https://github.com/crypdick/architecture-boundaries"
-rev = "v8.0.0"
+rev = "v9.0.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
 
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+https://github.com/crypdick/architecture-boundaries@v8.0.0" architecture-boundaries
+uvx --from "git+https://github.com/crypdick/architecture-boundaries@v9.0.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
@@ -59,6 +59,21 @@ cannot reach the base ref exits 2. In GitHub Actions, check out with
 Start from [examples/architecture.toml](examples/architecture.toml). Fix
 classification errors first, then record reviewed debt in a baseline. No command
 generates a baseline: every exception is written and justified by hand.
+
+### Upgrading from v8
+
+Set `version = 9` in the policy and any baseline. Run the checker and review each
+`architecture-unused-export` finding. Remove names that only the owning package
+needs from `__all__`; the implementation can stay. For consumers outside the scan,
+name the exact export and explain who uses it in the policy:
+
+```toml
+[external_exports]
+"app.core.api.run" = "Console script entry point in pyproject.toml."
+```
+
+There is no unused-export baseline. The [ratchet](#ratchet) holds these grants
+after adoption, so review them alongside the version change.
 
 ### Agent skill
 
@@ -109,6 +124,11 @@ These are rules, not options.
   module lists in `__all__`, whether by `from pkg.api import name` or by attribute
   access. Of the dunder names, only `__name__`, `__doc__`, `__file__`, `__all__`,
   and `__version__` are open. The owning package and composition roots are exempt.
+- **Every export has a consumer.** Another scanned package must take the name
+  by `from` import or attribute access. Aliases, re-exports, type-only imports,
+  internal packages and composition roots count. Importing the module alone
+  does not. Neither do uses within the owning package or files in `unchecked`.
+  A public module with no exports may declare `__all__ = []`.
 - **No namespace reflection.** `__dict__`, `__globals__`, `__builtins__`,
   `__loader__`, or `__spec__` anywhere in an attribute chain rooted at an imported
   first-party name, or imported by name from a first-party module, fails in every
@@ -175,7 +195,7 @@ These are rules, not options.
 
 Unknown fields, malformed types, duplicate list entries, and stale declarations fail.
 
-- `version`: integer equal to the checker's major version, `8` for release 8.x.
+- `version`: integer equal to the checker's major version, `9` for release 9.x.
   Any other value fails. Upgrading to a new major means reviewing its release
   notes and setting the number by hand; see [Ratchet](#ratchet).
 - `source_roots`: nonempty array of `{path, module, exclude?}`. Paths are exact
@@ -219,6 +239,11 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
   Overrides need the budget enabled and never relax outbound rules.
 - `api_max_exports`: required positive integer. Limits the length of `__all__` in
   every declared public module.
+- `external_exports`: optional table mapping each fully qualified export name
+  to a nonempty reason identifying its unscanned consumer, such as a plugin
+  loader or downstream library. Quote the dotted key. No wildcards. An entry
+  fails if the name is no longer exported or another scanned package takes it.
+  These names still count toward `api_max_exports`.
 - `package_max_lines`: optional integer, at least 500. Limits the code lines in the
   modules each package owns; a nested package with its own declaration counts
   separately. A code line is any line that is neither blank nor only a comment, so
@@ -243,7 +268,7 @@ stale or reduced entries fail. Changing either role invalidates the entry. An
 internal package is recorded under its anchor's role.
 
 ```toml
-version = 8 # the checker's major version, as in the policy
+version = 9 # the checker's major version, as in the policy
 
 [[violations]]
 importer = "app.adapter.api"
@@ -308,7 +333,7 @@ after the branch forked. Relative to each commit:
 - `stdlib_only` may not be turned off, and `standalone_modules` may not lose a
   module that still exists.
 - `composition_roots` may not gain a module.
-- `file_overrides`, `dynamic_loading`, and `unchecked` may not gain a key.
+- `file_overrides`, `dynamic_loading`, `external_exports`, and `unchecked` may not gain a key.
 - No source root may gain an `exclude` pattern.
 - `api_max_exports` may not rise. `root_module_max_inbound_importers` and
   `package_max_lines` may not rise or be removed.
@@ -377,7 +402,9 @@ The `__all__` contract covers `from` imports and attribute chains on a public
 module, and only the first name after the module: what a caller reaches through an
 exported object is not followed. An exported name must be bound by a top-level
 statement, so a name bound only inside `if`, `try`, or a function fails. Names
-added through a module `__getattr__` are not seen.
+added through a module `__getattr__` are not seen. The consumer check uses
+these same static references, including attributes on literal loader calls.
+It does not prove an imported name is ever used at runtime.
 
 A module value is an import-bound name, an attribute chain from one, or a literal
 loader call, used as anything but the base of an attribute access; an import in a

@@ -23,6 +23,7 @@ _OPTIONAL = {
     "file_overrides",
     "standalone_modules",
     "dynamic_loading",
+    "external_exports",
     "stdlib_only",
     "unchecked",
 }
@@ -82,6 +83,7 @@ class Policy:
     package_line_limit: int | None
     standalone_modules: frozenset[str]
     dynamic_loading: frozenset[str]
+    external_exports: frozenset[str]
     stdlib_only: bool
     unchecked: tuple[str, ...]
     """Paths and ``/**`` subtrees whose Python files are deliberately left unscanned."""
@@ -129,7 +131,8 @@ def load_policy(root: Path, path: Path) -> Policy:
         standalone_modules=frozenset(
             schema.module_names(raw.get("standalone_modules", []), "standalone_modules")
         ),
-        dynamic_loading=_dynamic_loading(raw.get("dynamic_loading", {})),
+        dynamic_loading=_reasoned_names(raw, "dynamic_loading"),
+        external_exports=_reasoned_names(raw, "external_exports"),
         stdlib_only=schema.boolean(raw.get("stdlib_only", False), "stdlib_only"),
         unchecked=_unchecked(raw.get("unchecked", {})),
     )
@@ -236,12 +239,14 @@ def _unbounded_inbound_paths(value: object) -> frozenset[str]:
     return frozenset(paths)
 
 
-def _dynamic_loading(value: object) -> frozenset[str]:
-    modules = set()
-    for name, reason in schema.mapping(value, "dynamic_loading").items():
-        schema.reason(reason, f"dynamic_loading.{name}")
-        modules.add(schema.module_name(name, "dynamic_loading key"))
-    return frozenset(modules)
+def _reasoned_names(raw: dict[str, Any], field: str) -> frozenset[str]:
+    entries = schema.mapping(raw.get(field, {}), field)
+    for name, reason in entries.items():
+        schema.reason(reason, f"{field}.{name}")
+        schema.module_name(name, f"{field} key")
+        if field == "external_exports" and "." not in name:
+            raise ConfigError(f"external_exports key must include the module and export name, got {name!r}")
+    return frozenset(entries)
 
 
 def _unchecked(value: object) -> tuple[str, ...]:
