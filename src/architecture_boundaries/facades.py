@@ -88,7 +88,12 @@ def check_contracts(
                 continue
             if use.name in _OPEN_DUNDERS:
                 continue
-            if importer in policy.composition_roots:
+            # Wiring may reach private collaborators, but not widen another domain's contract.
+            target = ownership.owners[use.module].assignment
+            source = ownership.owners[importer].assignment
+            if importer in policy.composition_roots and (
+                target is None or (source is not None and source.domain == target.domain)
+            ):
                 exempt.add(importer)
                 continue
             message = (

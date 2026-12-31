@@ -7,15 +7,20 @@ from typing import TYPE_CHECKING, Any
 
 from . import schema
 from .diagnostics import ConfigError
+from .patterns import ASSIGNMENT_FIELDS, read_assignment, read_domains, read_patterns
 from .sizes import CEILING_STEP
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from .patterns import Assignment, Domain, Patterns
+
 _DEFAULT_GUIDANCE = "Depend on the declared inward contract or assemble at an exact composition root."
 _REQUIRED = {"version", "source_roots", "roles", "packages", "api_max_exports"}
 _OPTIONAL = {
     "package_families",
+    "domains",
+    "patterns",
     "composition_roots",
     "default_violation_guidance",
     "root_module_max_inbound_importers",
@@ -54,6 +59,7 @@ class DeclaredPackage:
     role: str | None
     """``None`` for an internal package, which takes the role of the package enclosing it."""
     public: bool
+    assignment: Assignment | None
     include_descendants: bool = True
     allowed: frozenset[str] = frozenset()
     """Sibling package names; only internal packages declare this list."""
@@ -67,6 +73,7 @@ class PackageFamily:
     prefix: str
     role: str
     public: bool
+    assignment: Assignment | None
 
 
 @dataclass(frozen=True)
@@ -75,6 +82,8 @@ class Policy:
     path: Path
     source_roots: tuple[SourceRoot, ...]
     roles: dict[str, Role]
+    patterns: Patterns
+    domains: dict[str, Domain]
     packages: tuple[DeclaredPackage, ...]
     package_families: tuple[PackageFamily, ...]
     composition_roots: frozenset[str]
@@ -95,6 +104,8 @@ def load_policy(root: Path, path: Path) -> Policy:
     raw = schema.table(schema.load_toml(path), "policy", _REQUIRED | _OPTIONAL, _REQUIRED)
     schema.version(raw, "policy")
     roles = _roles(raw["roles"])
+    patterns = read_patterns(raw.get("patterns", {}), set(roles))
+    domains = read_domains(raw.get("domains", {}), patterns)
     limit = raw.get("root_module_max_inbound_importers")
     if limit is not None:
         schema.positive_int(limit, "root_module_max_inbound_importers")
@@ -112,12 +123,14 @@ def load_policy(root: Path, path: Path) -> Policy:
         path=path,
         source_roots=_source_roots(raw["source_roots"], root),
         roles=roles,
+        patterns=patterns,
+        domains=domains,
         packages=tuple(
-            _package(entry, f"packages[{index}]", roles)
+            _package(entry, f"packages[{index}]", roles, domains, patterns)
             for index, entry in enumerate(schema.tables(raw["packages"], "packages"))
         ),
         package_families=tuple(
-            _family(entry, f"package_families[{index}]", roles)
+            _family(entry, f"package_families[{index}]", roles, domains, patterns)
             for index, entry in enumerate(schema.tables(raw.get("package_families", []), "package_families"))
         ),
         composition_roots=frozenset(
@@ -172,13 +185,7 @@ def _roles(value: object) -> dict[str, Role]:
         item = schema.table(
             entry, where, {"allowed_dependencies", "violation_guidance"}, {"allowed_dependencies"}
         )
-        allowed = frozenset(schema.strings(item["allowed_dependencies"], f"{where}.allowed_dependencies"))
-        # Peers of one role stay strangers: a self-allowing role would open its whole layer.
-        if name in allowed:
-            raise ConfigError(f"{where} must not allow itself")
-        unknown = allowed - entries.keys()
-        if unknown:
-            raise ConfigError(f"{where} allows unknown role(s): {', '.join(sorted(unknown))}")
+        allowed = schema.dependencies(item, entries, where, name, "role")
         guidance = schema.text(item.get("violation_guidance", ""), f"{where}.violation_guidance")
         roles[name] = Role(name, allowed, guidance)
     return roles
@@ -199,16 +206,20 @@ def _reject_public_modules(entry: object, where: str) -> None:
         )
 
 
-def _package(entry: object, where: str, roles: dict[str, Role]) -> DeclaredPackage:
+def _package(
+    entry: object, where: str, roles: dict[str, Role], domains: dict[str, Domain], patterns: Patterns
+) -> DeclaredPackage:
     _reject_public_modules(entry, where)
     required = {"name", "root", "public"}
     item = schema.mapping(entry, where)
     if "role" not in item:
         required.add("allowed_dependencies")
-    schema.table(item, where, required | {"role", "include_descendants"}, required)
+    schema.table(item, where, required | {"role", "include_descendants"} | ASSIGNMENT_FIELDS, required)
+    root = schema.module_name(item["root"], f"{where}.root")
     return DeclaredPackage(
         name=schema.module_name(item["name"], f"{where}.name"),
-        root=schema.module_name(item["root"], f"{where}.root"),
+        root=root,
+        assignment=read_assignment(item, where, root, domains, patterns),
         role=_known_role(item, where, roles) if "role" in item else None,
         public=schema.boolean(item["public"], f"{where}.public"),
         include_descendants=schema.boolean(
@@ -220,16 +231,21 @@ def _package(entry: object, where: str, roles: dict[str, Role]) -> DeclaredPacka
     )
 
 
-def _family(entry: object, where: str, roles: dict[str, Role]) -> PackageFamily:
+def _family(
+    entry: object, where: str, roles: dict[str, Role], domains: dict[str, Domain], patterns: Patterns
+) -> PackageFamily:
     _reject_public_modules(entry, where)
-    item = schema.table(entry, where, {"name", "root_pattern", "role", "public"})
+    required = {"name", "root_pattern", "role", "public"}
+    item = schema.table(entry, where, required | ASSIGNMENT_FIELDS, required)
     pattern = schema.text(item["root_pattern"], f"{where}.root_pattern")
     # One level only: a recursive wildcard would promote implementation subpackages to peers.
     if not pattern.endswith(".*"):
         raise ConfigError(f"{where}.root_pattern must end in a one-level '.*'")
+    prefix = schema.module_name(pattern.removesuffix(".*"), f"{where}.root_pattern")
     return PackageFamily(
         name=schema.module_name(item["name"], f"{where}.name"),
-        prefix=schema.module_name(pattern.removesuffix(".*"), f"{where}.root_pattern"),
+        prefix=prefix,
+        assignment=read_assignment(item, where, prefix, domains, patterns),
         role=_known_role(item, where, roles),
         public=schema.boolean(item["public"], f"{where}.public"),
     )

@@ -100,6 +100,18 @@ def strings(value: object, where: str) -> list[str]:
     return value
 
 
+def dependencies(
+    item: dict[str, Any], entries: dict[str, Any], where: str, name: str, kind: str
+) -> frozenset[str]:
+    """Validate directed edges against the declared nodes of one graph."""
+    allowed = frozenset(strings(item.get("allowed_dependencies", []), f"{where}.allowed_dependencies"))
+    if name in allowed:
+        raise ConfigError(f"{where} must not allow itself")
+    if unknown := allowed - entries.keys():
+        raise ConfigError(f"{where} allows unknown {kind}(s): {', '.join(sorted(unknown))}")
+    return allowed
+
+
 def module_name(value: object, where: str) -> str:
     if not isinstance(value, str) or not all(part.isidentifier() for part in value.split(".")):
         raise ConfigError(f"{where} must be an exact dotted module name, got {value!r}")

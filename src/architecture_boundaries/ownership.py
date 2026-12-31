@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -12,6 +12,7 @@ from .policy import DeclaredPackage
 
 if TYPE_CHECKING:
     from .discovery import SourceModule
+    from .patterns import Assignment
     from .policy import Policy
 
 
@@ -26,6 +27,7 @@ class Package:
     public_module: str | None
     """``<root>.api`` for a multi-module package, the root for a single module, ``None`` when private."""
     include_descendants: bool
+    assignment: Assignment | None
     enclosing: Package | None = None
     """The package an internal package is nested in; ``None`` for a global package."""
 
@@ -59,9 +61,14 @@ def resolve_ownership(policy: Policy, modules: dict[str, SourceModule]) -> tuple
         public = None
         if entry.public:
             public = f"{entry.root}.api" if size[entry.root] > 1 else entry.root
-        enclosing = None
+        parent = resolved.get(_owner(entry.root, by_root, below=True) or "")
+        enclosing = parent if entry.role is None else None
+        assignment = entry.assignment or (enclosing.assignment if enclosing else None)
+        if parent and parent.assignment and (not assignment or assignment.domain != parent.assignment.domain):
+            messages.append(
+                f"package {entry.name!r} is nested in domain {parent.assignment.domain!r} and must stay in that domain"
+            )
         if entry.role is None:
-            enclosing = resolved.get(_owner(entry.root, by_root, below=True) or "")
             if enclosing is None:
                 messages.append(
                     f"internal package {entry.name!r} has no role and no enclosing package; "
@@ -76,7 +83,7 @@ def resolve_ownership(policy: Policy, modules: dict[str, SourceModule]) -> tuple
         role = entry.role or (enclosing.role if enclosing else "")
         resolved.setdefault(
             entry.root,
-            Package(entry.name, entry.root, role, public, entry.include_descendants, enclosing),
+            Package(entry.name, entry.root, role, public, entry.include_descendants, assignment, enclosing),
         )
     packages = [resolved[entry.root] for entry in declared]
     owners = {name: resolved[root] for name, root in owner_roots.items()}
@@ -159,6 +166,7 @@ def _declared_packages(
                 root=child,
                 role=family.role,
                 public=family.public,
+                assignment=replace(family.assignment, root=child) if family.assignment else None,
             )
             for child in children
         )

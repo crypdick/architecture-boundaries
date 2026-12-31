@@ -15,6 +15,7 @@ from .discovery import check_aliases, check_unchecked, check_unchecked_imports, 
 from .facades import check_api_widths, check_contracts, check_star_imports, read_facades
 from .imports import scan_imports
 from .ownership import resolve_ownership
+from .patterns import check_patterns
 from .policy import load_policy
 from .ratchet import check_ratchet
 from .sizes import check_package_sizes
@@ -50,6 +51,7 @@ def check_architecture(
         dependencies, unresolved = collect_dependencies(modules, imports, ownership)
         diagnostics.extend(unresolved)
         diagnostics.extend(check_package_graph(policy, ownership, dependencies))
+        diagnostics.extend(check_patterns(policy, dependencies))
         diagnostics.extend(ancestor_imports(dependencies))
         diagnostics.extend(unrecorded_violations(find_violations(dependencies, policy), baseline, policy))
         diagnostics.extend(check_inbound_budgets(policy, modules, dependencies, baseline))
