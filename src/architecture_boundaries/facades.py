@@ -16,8 +16,8 @@ if TYPE_CHECKING:
     from .ownership import Ownership
     from .policy import Policy
 
-Exports = dict[str, frozenset[str] | None]
-"""Declared names of each public module; ``None`` when its ``__all__`` cannot be trusted."""
+Exports = dict[str, dict[str, int] | None]
+"""Export names and source lines by public module; ``None`` when its ``__all__`` cannot be trusted."""
 
 # Module metadata any importer may read without it being part of the contract.
 _OPEN_DUNDERS = frozenset({"__name__", "__doc__", "__file__", "__all__", "__version__"})
@@ -77,15 +77,16 @@ def check_contracts(
     """
     diagnostics: list[Diagnostic] = []
     exempt: set[str] = set()
+    consumed: set[str] = set()
     for importer, found in imports.items():
         for use in found.symbol_uses:
             declared = exports.get(use.module)
-            if (
-                declared is None
-                or use.name in declared
-                or use.name in _OPEN_DUNDERS
-                or ownership.owners[importer] == ownership.owners[use.module]
-            ):
+            if declared is None or ownership.owners[importer] == ownership.owners[use.module]:
+                continue
+            if use.name in declared:
+                consumed.add(f"{use.module}.{use.name}")
+                continue
+            if use.name in _OPEN_DUNDERS:
                 continue
             if importer in policy.composition_roots:
                 exempt.add(importer)
@@ -107,7 +108,43 @@ def check_contracts(
             diagnostics.append(
                 Diagnostic(modules[public].path.as_posix(), line, "architecture-api-module", message)
             )
+    diagnostics.extend(_unused_exports(policy, modules, exports, consumed))
     return diagnostics, exempt
+
+
+def _unused_exports(
+    policy: Policy, modules: dict[str, SourceModule], exports: Exports, consumed: set[str]
+) -> list[Diagnostic]:
+    """Every export needs a cross-package use or a still necessary external consumer grant."""
+    diagnostics = []
+    for module, names in exports.items():
+        if names is None:
+            continue
+        for name, line in names.items():
+            key = f"{module}.{name}"
+            if key not in consumed and key not in policy.external_exports:
+                message = (
+                    f"{key!r} has no consumer in another scanned package; remove it from __all__ "
+                    "or document its external consumer in external_exports"
+                )
+                diagnostics.append(
+                    Diagnostic(modules[module].path.as_posix(), line, "architecture-unused-export", message)
+                )
+    for key in policy.external_exports:
+        module, _, name = key.rpartition(".")
+        # An unreadable __all__ cannot prove an exception stale.
+        names = exports.get(module, {})
+        if names is None:
+            continue
+        if name not in names:
+            reason = "is not an export of a public module"
+        elif key in consumed:
+            reason = "has a consumer in another scanned package"
+        else:
+            continue
+        message = f"external_exports entry {key!r} {reason}; remove it"
+        diagnostics.append(Diagnostic(policy.path.as_posix(), 0, "architecture-stale", message))
+    return diagnostics
 
 
 def check_api_widths(
@@ -140,7 +177,7 @@ def check_api_widths(
     return diagnostics
 
 
-def _declared_exports(tree: ast.Module) -> tuple[frozenset[str] | None, list[tuple[int, str]]]:
+def _declared_exports(tree: ast.Module) -> tuple[dict[str, int] | None, list[tuple[int, str]]]:
     """Return the facade's exported names, or the reasons its ``__all__`` cannot be trusted.
 
     The one accepted form is a single top-level assignment of a list or tuple of
@@ -166,24 +203,23 @@ def _declared_exports(tree: ast.Module) -> tuple[frozenset[str] | None, list[tup
         for node in ast.walk(tree)
         if isinstance(node, ast.Name) and _is_all(node) and node is not target
     ]
-    names = _string_literals(definition.value)
-    if names is None:
+    literals = _string_literals(definition.value)
+    if literals is None:
         problems.append((definition.lineno, "__all__ must be a literal list or tuple of string names"))
-    elif len(set(names)) != len(names):
+    elif len(dict(literals)) != len(literals):
         problems.append((definition.lineno, "__all__ lists a name more than once"))
-    if names is None or problems:
+    if literals is None or problems:
         return None, sorted(set(problems))
-    return frozenset(names), []
+    return dict(literals), []
 
 
 def _unreal_exports(
-    tree: ast.Module, module: SourceModule, names: frozenset[str], importable: set[str]
+    tree: ast.Module, module: SourceModule, names: dict[str, int], importable: set[str]
 ) -> list[tuple[int, str]]:
     """Reject exported names that nothing binds, and names that hand callers a whole scanned module."""
-    line = next(node.lineno for node in ast.walk(tree) if isinstance(node, ast.Name) and _is_all(node))
     bound = _top_level_bindings(tree, module, importable)
     problems = []
-    for name in sorted(names):
+    for name, line in names.items():
         submodule = f"{module.name}.{name}"
         # A package's submodule replaces any same-named attribute once it is imported.
         target = submodule if module.is_package and submodule in importable else bound.get(name)
@@ -243,11 +279,11 @@ def _top_level_bindings(
     return bound
 
 
-def _string_literals(value: ast.expr | None) -> list[str] | None:
+def _string_literals(value: ast.expr | None) -> list[tuple[str, int]] | None:
     if not isinstance(value, ast.List | ast.Tuple):
         return None
     names = [
-        element.value
+        (element.value, element.lineno)
         for element in value.elts
         if isinstance(element, ast.Constant) and isinstance(element.value, str)
     ]

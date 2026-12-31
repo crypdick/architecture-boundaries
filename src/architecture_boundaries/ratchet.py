@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 _DEFAULT_BASES = ("origin/main", "main")
 _HUMAN = "only a human committing with --no-verify may loosen it"
-_GRANT_TABLES = ("file_overrides", "dynamic_loading", "unchecked")
+_GRANT_TABLES = ("file_overrides", "dynamic_loading", "external_exports", "unchecked")
 _BUDGETS = ("root_module_max_inbound_importers", "api_max_exports", "package_max_lines")
 _VIOLATION_KEY = ("importer", "importer_role", "target_role", "rule", "kind")
 # baseline table, the field naming each entry, the policy budget the entries answer to

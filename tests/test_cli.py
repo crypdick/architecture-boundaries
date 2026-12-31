@@ -95,10 +95,10 @@ public = true
         )
 
     def write(self, filename: str, source: str) -> None:
-        # Every facade must declare __all__; fixtures about other rules export the one name they share.
-        # One physical line, so the fixtures' code-line counts stay one per facade.
+        # Every facade must declare __all__; unrelated fixtures need no exports.
+        # Two statements per facade for package-size fixtures.
         if filename.endswith("/api.py") and "__all__" not in source:
-            source += 'Contract = object(); __all__ = ["Contract"]\n'
+            source += "Contract = object(); __all__ = []\n"
         path = self.root / filename
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding="utf-8")
@@ -140,6 +140,7 @@ public = true
         self.assertNotIn("Traceback", result.stdout + result.stderr)
 
     def test_allowed_public_and_internal_imports_pass(self) -> None:
+        self.write("src/acme/domain/api.py", "Contract = object(); __all__ = ['Contract']\n")
         self.write(
             "src/acme/adapter/api.py", "from acme.domain.api import Contract\nfrom . import internal\n"
         )
@@ -188,11 +189,15 @@ public = true
         for source in (
             "import acme.domain.api\nacme.domain.api.Contract\n",
             "import acme.adapter.internal\nacme.domain.api.Contract\n",
-            "domain = object()\ndomain.internal.SECRET\n",
         ):
             with self.subTest(source=source):
+                self.write("src/acme/domain/api.py", "Contract = object(); __all__ = ['Contract']\n")
                 self.write("src/acme/adapter/api.py", source)
                 self.assert_passes()
+
+        self.write("src/acme/domain/api.py", "")
+        self.write("src/acme/adapter/api.py", "domain = object()\ndomain.internal.SECRET\n")
+        self.assert_passes()
 
     def test_attribute_access_is_baselined_apart_from_the_import_it_repeats(self) -> None:
         baseline = (
@@ -563,12 +568,13 @@ reason = "Migrate caller with domain facade."
                 # Written directly: the fixture helper would add the declaration under test.
                 path.write_text(source, encoding="utf-8")
                 self.assert_rejected(f"src/acme/domain/{finding}")
-        for source in (
-            "a = b = 1\n__all__ = ['a', 'b']\n",
-            "a = 1\n__all__: tuple[str, ...] = ('a',)\n",
-            "__all__ = []\n",
+        for source, consumer in (
+            ("a = b = 1\n__all__ = ['a', 'b']\n", "from acme.domain.api import a, b\n"),
+            ("a = 1\n__all__: tuple[str, ...] = ('a',)\n", "from acme.domain.api import a\n"),
+            ("__all__ = []\n", ""),
         ):
             with self.subTest(source=source):
+                self.write("src/acme/entry.py", consumer)
                 path.write_text(source, encoding="utf-8")
                 self.assert_passes()
 
@@ -609,6 +615,10 @@ reason = "Migrate caller with domain facade."
             "import json\nfrom .internal import Shown as Renamed\n\ndef function(): ...\nclass Class: ...\n"
             "VALUE: int = 1\nFIRST, SECOND = 1, 2\n"
             "__all__ = ['json', 'Renamed', 'function', 'Class', 'VALUE', 'FIRST', 'SECOND']\n",
+        )
+        self.write(
+            "src/acme/entry.py",
+            "from acme.domain.api import json, Renamed, function, Class, VALUE, FIRST, SECOND\n",
         )
         self.assert_passes()
 
@@ -652,6 +662,7 @@ reason = "Migrate caller with domain facade."
             "__all__ = ['first', 'second', 'third', 'fourth', 'fifth']\n",
         )
         self.write("src/acme/adapter/internal.py", "from . import api\nheld = (api,)\n")
+        self.write("src/acme/entry.py", "from acme.domain.api import first, second, third, fourth, fifth\n")
         self.assert_passes()
 
     def test_every_public_module_is_a_contract(self) -> None:
@@ -664,7 +675,7 @@ reason = "Migrate caller with domain facade."
         self.write("src/acme/sibling.py", "FIRST = 1\nSECOND = 2\n")
         self.assert_rejected("src/acme/sibling.py: architecture-api-all: public module must define __all__")
         self.write("src/acme/sibling.py", "FIRST = 1\nSECOND = 2\n__all__ = ['FIRST']\n")
-        self.assert_passes()
+        self.assert_rejected("architecture-unused-export: 'acme.sibling.FIRST'")
         self.write("src/acme/entry.py", "from acme.sibling import FIRST\n")
         self.assert_passes()
         self.write("src/acme/entry.py", "from acme.sibling import SECOND\n")
@@ -675,6 +686,71 @@ reason = "Migrate caller with domain facade."
         self.enable_api_budget(1)
         output = self.assert_rejected("src/acme/sibling.py: architecture-api-width:")
         self.assertIn("public module 'acme.sibling' exports 2 names; limit is 1", output)
+
+    def test_only_cross_package_symbol_uses_consume_exports(self) -> None:
+        self.write("src/acme/domain/api.py", "One = Two = 1\n__all__ = [\n    'One',\n    'Two',\n]\n")
+        self.write("src/acme/domain/internal.py", "from .api import Two\n")
+        self.write("src/acme/entry.py", "import acme.domain.api\nfrom acme.domain.api import One as Two\n")
+        self.write("tests/test_domain.py", "from acme.domain.api import Two\n")
+        self.policy += '\n[unchecked]\n"tests/**" = "Outside the production graph."\n'
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(
+            "src/acme/domain/api.py:4: architecture-unused-export: 'acme.domain.api.Two'", result.stdout
+        )
+        self.assertIn("Found 1 architecture policy problem", result.stdout)
+        for access in (
+            "from ..domain import api as contract\ncontract.Two.method()\n",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from ..domain.api import Two\n",
+            "from importlib import import_module as load\nload('.api', 'acme.domain').Two.method()\n",
+            "from pkgutil import resolve_name\nresolve_name('acme.domain.api:Two')\n",
+        ):
+            with self.subTest(access=access):
+                self.write("src/acme/adapter/internal.py", access)
+                self.assert_passes()
+
+    def test_consumers_include_internal_packages_reexports_and_composition_roots(self) -> None:
+        self.nest()
+        self.configure('composition_roots = ["acme.entry"]')
+        self.write("src/acme/domain/store/api.py", "Item = 1\n__all__ = ['Item']\n")
+        self.write("src/acme/domain/api.py", "from .store.api import Item as Public\n__all__ = ['Public']\n")
+        self.write("src/acme/entry.py", EXEMPT_IMPORT + "from acme.domain.api import Public\n")
+        self.assert_passes()
+        self.write("src/acme/entry.py", EXEMPT_IMPORT)
+        output = self.assert_rejected("architecture-unused-export: 'acme.domain.api.Public'")
+        self.assertNotIn("architecture-unused-export: 'acme.domain.store.api.Item'", output)
+
+    def test_external_exports_are_exact_and_must_stay_necessary(self) -> None:
+        self.policy += '\n[external_exports]\n"acme.domain.api.Plugin" = "Loaded by entry point."\n'
+        self.write("src/acme/domain/api.py", "Plugin = Extra = 1\n__all__ = ['Plugin', 'Extra']\n")
+        self.assert_rejected("architecture-unused-export: 'acme.domain.api.Extra'")
+        self.write("src/acme/domain/api.py", "Plugin = 1\n__all__ = ['Plugin']\n")
+        self.assert_passes()
+        self.write("src/acme/entry.py", "from acme.domain.api import Plugin\n")
+        stale = "architecture.toml: architecture-stale: external_exports entry 'acme.domain.api.Plugin'"
+        self.assert_rejected(stale)
+        self.write("src/acme/entry.py", "")
+        self.write("src/acme/domain/api.py", "__all__ = [*NAMES]\n")
+        self.assertNotIn(stale, self.assert_rejected("architecture-api-all"))
+        self.write("src/acme/domain/api.py", "")
+        self.assert_rejected(stale)
+
+    def test_external_exports_require_qualified_names_and_reasons(self) -> None:
+        original = self.policy
+        for entry in (
+            '"acme.domain.api.*" = "All"',
+            'Plugin = "Unqualified"',
+            '"acme.domain.api.Plugin" = " "',
+        ):
+            with self.subTest(entry=entry):
+                self.policy = original + f"\n[external_exports]\n{entry}\n"
+                self.assert_config_error("external_exports")
+
+    def test_external_export_exceptions_cannot_be_added_to_pass_the_check(self) -> None:
+        self.commit()
+        self.write("src/acme/domain/api.py", "Plugin = 1\n__all__ = ['Plugin']\n")
+        self.policy += '\n[external_exports]\n"acme.domain.api.Plugin" = "Loaded by entry point."\n'
+        self.assert_ratchet("architecture.toml", "external_exports gained 'acme.domain.api.Plugin'")
 
     def test_other_packages_may_take_only_names_in_all(self) -> None:
         self.write("src/acme/domain/api.py", "from .internal import Hidden, Shown\n__all__ = ['Shown']\n")
@@ -691,6 +767,7 @@ reason = "Migrate caller with domain facade."
                     f"src/acme/adapter/internal.py:{line}: architecture-api-contract:"
                 )
                 self.assertIn("takes 'Hidden' from 'acme.domain.api'", output)
+        self.write("src/acme/sibling.py", "from acme.domain.api import Shown\n")
         # Only module metadata is open; any other dunder is a name like the rest.
         for dunder in ("__dict__", "__getattribute__", "__builtins__", "__loader__", "__spec__"):
             with self.subTest(dunder=dunder):
@@ -872,6 +949,7 @@ reason = "Migrate caller with domain facade."
                 self.write("src/acme/adapter/internal.py", source)
                 output = self.assert_rejected(f"src/acme/adapter/internal.py:2: architecture-{code}:")
                 self.assertNotIn("architecture-dynamic", output)
+        self.write("src/acme/domain/api.py", "Contract = object(); __all__ = ['Contract']\n")
         self.write(
             "src/acme/adapter/internal.py",
             'import importlib\nimport pkgutil\nimportlib.import_module("acme.domain.api")\n'
@@ -1157,8 +1235,10 @@ reason = "Migrate caller with domain facade."
         )
         self.policy += '\n[[packages]]\nname="shared"\nroot="acme.shared"\nrole="domain"\npublic=true\n'
         self.write("src/acme/shared.py", facade(1))
-        for filename in ("entry", "sibling"):
-            self.write(f"src/acme/{filename}.py", "import acme.shared\n")
+        self.configure('composition_roots = ["acme.entry"]')
+        self.write("src/acme/entry.py", EXEMPT_IMPORT + "from acme.shared import name_0\n")
+        self.write("src/acme/sibling.py", "import acme.shared\n")
+        self.write("src/acme/adapter/internal.py", "from acme.domain.api import name_0, name_1, name_2\n")
         self.write("src/acme/domain/api.py", facade(3))
         self.commit()
         # A budget switched on or lowered after the commit records the debt it finds: tightening is free.
@@ -1181,7 +1261,7 @@ reason = "Migrate caller with domain facade."
             "architecture-baseline.toml",
             "root_module_inbound_imports entry 'src/acme/shared.py' was 2 at HEAD and rose to 3",
         )
-        self.write("src/acme/adapter/internal.py", "")
+        self.write("src/acme/adapter/internal.py", "from acme.domain.api import name_0, name_1, name_2\n")
         # A second facade cannot buy its way past a limit that was already in force.
         self.write("src/acme/adapter/api.py", facade(3))
         self.write("architecture-baseline.toml", baseline + exports.format("adapter", 3))
@@ -1190,6 +1270,10 @@ reason = "Migrate caller with domain facade."
             "api_exports entry 'acme.adapter.api' is new since HEAD, with count 3",
         )
         # A lowered limit may record what was legal under the old one, and nothing wider.
+        self.write(
+            "src/acme/entry.py",
+            "from acme.shared import name_0\nfrom acme.adapter.api import name_0, name_1\n",
+        )
         self.write("src/acme/adapter/api.py", facade(2))
         self.policy = self.policy.replace("api_max_exports = 2", "api_max_exports = 1")
         self.write("architecture-baseline.toml", baseline + exports.format("adapter", 2))
@@ -1198,6 +1282,10 @@ reason = "Migrate caller with domain facade."
         self.write("architecture-baseline.toml", baseline + exports.format("adapter", 3))
         self.assert_ratchet("architecture-baseline.toml", "api_exports entry 'acme.adapter.api' is new")
         # Shrinking and removing entries is free.
+        self.write(
+            "src/acme/entry.py", "from acme.shared import name_0\nfrom acme.adapter.api import name_0\n"
+        )
+        self.write("src/acme/adapter/internal.py", "from acme.domain.api import name_0, name_1\n")
         self.write("src/acme/adapter/api.py", facade(1))
         self.write("src/acme/domain/api.py", facade(2))
         self.write("src/acme/sibling.py", "")
@@ -1208,6 +1296,7 @@ reason = "Migrate caller with domain facade."
         entry = '\n[[api_exports]]\nmodule="acme.domain.api"\ncount=3\nreason="Split the facade."\n'
         self.write("src/acme/domain/api.py", facade(3))
         self.enable_api_budget(1)
+        self.write("src/acme/entry.py", "from acme.domain.api import name_0, name_1, name_2\n")
         adopted = self.policy
         # No commit holds the policy, then one holds it under another major version.
         for committed in (None, adopted.replace(VERSION, f"version = {MAJOR - 1}")):
@@ -1405,6 +1494,7 @@ public = false
         self.assert_rejected("package 'acme.domain' has 602 code lines; limit is 500")
 
     def test_api_budget_counts_declared_exports(self) -> None:
+        self.write("src/acme/entry.py", "from acme.domain.api import a, b\n")
         self.enable_api_budget(2)
         self.write(
             "src/acme/domain/api.py", "import os\nimport json\nimport ast\na = b = 1\n__all__ = ['a', 'b']\n"
@@ -1418,6 +1508,7 @@ public = false
     def test_api_budget_baseline_ratchets(self) -> None:
         self.enable_api_budget(1)
         entry = VERSION + '\n[[api_exports]]\nmodule="acme.domain.api"\ncount=3\nreason="Split the facade."\n'
+        self.write("src/acme/entry.py", "from acme.domain.api import a, b, c\n")
         bound = "a = b = c = d = 1\n"
         self.write("src/acme/domain/api.py", bound + "__all__ = ['a', 'b', 'c']\n")
         self.assert_rejected("architecture-api-width")
@@ -1468,6 +1559,7 @@ public = false
         for filename in ("__init__", "api", "internal", "nested/__init__"):
             self.write(f"src/acme/plugins/example/{filename}.py", "")
         self.assert_passes()
+        self.write("src/acme/domain/api.py", "Contract = object(); __all__ = ['Contract']\n")
         self.write("src/acme/plugins/example/api.py", "from acme.domain.api import Contract\n")
         self.assert_passes()
         self.write("src/acme/entry.py", "import acme.plugins.example.internal\n")

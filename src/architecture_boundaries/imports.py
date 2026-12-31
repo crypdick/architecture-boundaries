@@ -231,8 +231,8 @@ class _ImportVisitor(ast.NodeVisitor):
         self.module_values: set[tuple[int, str]] = set()
         """Line and description of each module, or namespace holding one, used as a value."""
         self._in_class_body = False
-        self._attribute_bases: set[int] = set()
-        """Identity of each call whose result is only read through an attribute."""
+        self._attribute_bases: dict[int, str] = {}
+        """Attribute chain read from each call result, keyed by identity of the call."""
 
     def _add(self, target: str, line: int) -> None:
         if target.partition(".")[0] in self._first_party_roots:
@@ -342,18 +342,18 @@ class _ImportVisitor(ast.NodeVisitor):
             if module is not None:
                 self.reached.add((node.lineno, module))
         # Only the whole chain names the module reached; its inner links name parents.
-        attributes = set()
+        attributes = []
         root: ast.expr = node
         while isinstance(root, ast.Attribute):
-            attributes.add(root.attr)
+            attributes.append(root.attr)
             root = root.value
             self._note_value(root, base=True)
         if isinstance(root, ast.Name) and any(
             target.partition(".")[0] in self._first_party_roots for target in self._bindings.get(root.id, ())
         ):
-            self.reflections.update((node.lineno, attribute) for attribute in attributes & _REFLECTION)
+            self.reflections.update((node.lineno, attribute) for attribute in set(attributes) & _REFLECTION)
         if isinstance(root, ast.Call):
-            self._attribute_bases.add(id(root))
+            self._attribute_bases[id(root)] = ".".join(reversed(attributes))
         if not isinstance(root, ast.Name):
             self.visit(root)
 
@@ -371,7 +371,13 @@ class _ImportVisitor(ast.NodeVisitor):
                 continue
             # A literal loader call is a module value like an imported name is.
             returned = target.replace(":", ".")
-            if returned in self._importable and id(node) not in self._attribute_bases:
+            if chain := self._attribute_bases.get(id(node)):
+                # Unlike import_module, a one-argument __import__ returns the top-level package.
+                base = returned.partition(".")[0] if loader.endswith("__import__") else returned
+                reached = self._longest_module(f"{base}.{chain}", node.lineno)
+                if reached is not None:
+                    self.reached.add((node.lineno, reached))
+            elif returned in self._importable:
                 self.module_values.add((node.lineno, f"the module {returned!r}"))
             if loader == "pkgutil.resolve_name":
                 # Both "pkg.mod:attr" and "pkg.mod.attr" import the longest module the name spells,

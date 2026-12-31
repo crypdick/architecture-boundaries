@@ -1,5 +1,5 @@
 # Starter, not a universal architecture. Rename units and roles after tracing imports.
-version = 8
+version = 9
 source_roots = [
   {path = "src/app", module = "app"},
   {path = "tests", module = "tests"},
@@ -11,6 +11,10 @@ api_max_exports = 20
 # Every Python file outside the source roots needs an entry here, with a reason:
 # [unchecked]
 # "scripts/**" = "One-off operator scripts; nothing imports them."
+
+# Only for a named export whose consumer the scanner cannot see:
+# [external_exports]
+# "app.core.api.run" = "Console script entry point in pyproject.toml."
 
 [roles.core]
 allowed_dependencies = []
