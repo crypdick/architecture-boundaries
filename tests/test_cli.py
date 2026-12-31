@@ -1581,16 +1581,147 @@ public = false
         ):
             self.write(f"src/acme/domain/{filename}.py", "")
         for name in ("store", "rules", "store.index"):
-            self.policy += f'[[packages]]\nname = "{name}"\nroot = "acme.domain.{name}"\npublic = true\n'
+            self.policy += f'[[packages]]\nname = "{name}"\nroot = "acme.domain.{name}"\npublic = true\nallowed_dependencies = []\n'
+
+    def allow_sibling(self, source: str, target: str) -> None:
+        marker = f'root = "acme.domain.{source}"\npublic = true\nallowed_dependencies = '
+        self.assertIn(marker + "[]", self.policy)
+        self.policy = self.policy.replace(marker + "[]", marker + f'["{target}"]')
+
+    def test_internal_dependencies_must_name_exact_siblings(self) -> None:
+        self.nest()
+        valid = self.policy
+        marker = 'root = "acme.domain.store"\npublic = true\n'
+        declaration = marker + "allowed_dependencies = []\n"
+        for replacement, error in (
+            (marker, "is missing field(s): allowed_dependencies"),
+            ('role = "adapter"\n' + declaration, "unknown field(s): allowed_dependencies"),
+            (declaration.replace("[]", '["rules", "rules"]'), "allowed_dependencies has duplicate entries"),
+            (declaration.replace("[]", '"rules"'), "allowed_dependencies must be a list"),
+        ):
+            with self.subTest(error=error):
+                self.policy = valid.replace(declaration, replacement)
+                self.assert_config_error(error)
+        for target, fragment in (
+            ("store", "must not allow itself"),
+            ("typo", "allows unknown package 'typo'"),
+            ("acme.domain.rules", "allows unknown package 'acme.domain.rules'"),
+            ("domain", "is not a sibling"),
+            ("store.index", "is not a sibling"),
+        ):
+            with self.subTest(target=target):
+                self.policy = valid
+                self.allow_sibling("store", target)
+                self.assert_rejected("architecture-policy: internal package 'store'", fragment)
+
+    def test_sibling_grants_must_be_used_and_form_a_dag_even_without_imports(self) -> None:
+        self.nest()
+        self.allow_sibling("store", "rules")
+        self.write("src/acme/domain/api.py", "import acme.domain.rules.api\n")
+        self.assert_rejected(
+            "architecture-stale: internal package 'acme.domain.store' does not import sibling 'acme.domain.rules'"
+        )
+        self.allow_sibling("rules", "store")
+        self.assert_rejected(
+            "architecture-cycle: internal package allowed dependency graph contains rules -> store -> rules"
+        )
+
+    def test_sibling_edges_are_checked_at_the_first_divergence(self) -> None:
+        self.nest()
+        self.write(
+            "src/acme/domain/store/index/deep.py",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from ...rules import api\n",
+        )
+        self.assert_rejected(
+            "src/acme/domain/store/index/deep.py:3: architecture-internal-dependency:",
+            "via type-checking-import, but internal package 'store' does not allow sibling 'rules'",
+        )
+        self.allow_sibling("store", "rules")
+        self.assert_passes()
+        # The grant belongs to store, not to each of its children. A deeper split has its own graph.
+        for filename in ("__init__", "api"):
+            self.write(f"src/acme/domain/store/cache/{filename}.py", "")
+        self.policy += '[[packages]]\nname = "cache"\nroot = "acme.domain.store.cache"\npublic = true\nallowed_dependencies = []\n'
+        self.write("src/acme/domain/store/cache/api.py", "from ..index import api\n")
+        self.assert_rejected("internal package 'cache' does not allow sibling 'store.index'")
+        self.allow_sibling("store.cache", "store.index")
+        self.assert_passes()
+
+    def test_composition_can_bypass_visibility_but_not_sibling_direction(self) -> None:
+        self.nest()
+        self.write("src/acme/domain/rules/wire.py", "import acme.domain.store.index.deep\n")
+        self.assert_rejected("architecture-internal-dependency", "architecture-visibility")
+        self.configure('composition_roots = ["acme.domain.rules.wire"]')
+        output = self.assert_rejected(
+            "architecture-internal-dependency", "package 'rules' does not allow sibling 'store'"
+        )
+        self.assertNotIn("architecture-visibility", output)
+        self.allow_sibling("rules", "store")
+        self.assert_passes()
+
+    def test_sibling_grants_follow_roots_not_editable_package_names(self) -> None:
+        self.nest()
+        self.allow_sibling("store", "rules")
+        self.write("src/acme/domain/store/internal.py", "import acme.domain.rules.api\n")
+        self.commit()
+        original = self.policy
+        self.policy = original.replace('"rules"', '"policy"').replace('"store"', '"storage"')
+        self.assert_passes()
+        # Swap the names without changing the named edge. Its direction by root is now reversed.
+        self.policy = (
+            original.replace('root = "acme.domain.rules"', 'root = "temporary"')
+            .replace('root = "acme.domain.store"', 'root = "acme.domain.rules"')
+            .replace('root = "temporary"', 'root = "acme.domain.store"')
+        )
+        self.write("src/acme/domain/store/internal.py", "")
+        self.write("src/acme/domain/rules/api.py", "import acme.domain.store.api\n")
+        self.assert_ratchet(
+            "architecture.toml",
+            "internal package 'acme.domain.rules' gained dependency 'acme.domain.store' since HEAD",
+        )
+
+    def test_new_sibling_can_have_edges_in_both_directions_but_cannot_widen_existing_pairs(self) -> None:
+        self.nest()
+        self.commit()
+        self.git("checkout", "--quiet", "-b", "extraction")
+        for filename in ("__init__", "api"):
+            self.write(f"src/acme/domain/shared/{filename}.py", "")
+        self.policy += '[[packages]]\nname = "shared"\nroot = "acme.domain.shared"\npublic = true\nallowed_dependencies = []\n'
+        self.allow_sibling("store", "shared")
+        self.allow_sibling("shared", "rules")
+        self.write("src/acme/domain/store/internal.py", "import acme.domain.shared.api\n")
+        self.write("src/acme/domain/shared/api.py", "import acme.domain.rules.api\n")
+        self.assert_passes()
+        self.commit()
+        self.assert_passes()
+        self.policy = self.policy.replace('["shared"]', '["rules"]')
+        self.write("src/acme/domain/store/internal.py", "import acme.domain.rules.api\n")
+        self.assert_ratchet(
+            "architecture.toml",
+            "internal package 'acme.domain.store' gained dependency 'acme.domain.rules' since HEAD",
+        )
+        self.commit()
+        self.assert_ratchet(
+            "architecture.toml",
+            "internal package 'acme.domain.store' gained dependency 'acme.domain.rules' since the merge-base with main",
+        )
+        self.policy = self.policy.replace('["rules"]', "[]")
+        self.write("src/acme/domain/store/internal.py", "")
+        self.write("src/acme/domain/shared/api.py", "")
+        self.assert_passes()
 
     def test_internal_api_is_visible_only_inside_its_enclosing_package(self) -> None:
         self.nest()
+        no_edges = self.policy
+        self.allow_sibling("rules", "store")
         # The enclosing package and a sibling, which shares its role, may both import the api.
         self.write("src/acme/domain/internal.py", "import acme.domain.store.api\n")
         self.write("src/acme/domain/rules/api.py", "import acme.domain.store.api\n")
         self.write("src/acme/domain/store/internal.py", "import acme.domain.store.index.api\n")
         self.assert_passes()
         # So may a package nested any depth below a sibling.
+        self.policy = no_edges
+        self.allow_sibling("store", "rules")
         self.write("src/acme/domain/rules/api.py", "")
         self.write("src/acme/domain/store/index/deep.py", "import acme.domain.rules.api\n")
         self.assert_passes()
@@ -1631,7 +1762,7 @@ public = false
         self.nest()
         for filename in ("__init__", "api"):
             self.write(f"src/acme/adapter/http/{filename}.py", "")
-        self.policy += '[[packages]]\nname = "http"\nroot = "acme.adapter.http"\npublic = true\n'
+        self.policy += '[[packages]]\nname = "http"\nroot = "acme.adapter.http"\npublic = true\nallowed_dependencies = []\n'
         self.write("src/acme/adapter/http/api.py", "import acme.domain.api\n")
         self.assert_passes()
         self.write("src/acme/adapter/http/api.py", "import acme.sibling\n")
@@ -1666,14 +1797,17 @@ public = false
 
     def test_internal_package_is_a_directory_nested_in_a_declared_package(self) -> None:
         valid = self.policy
-        self.policy += '[[packages]]\nname = "one"\nroot = "acme.domain.internal"\npublic = false\n'
+        self.policy += '[[packages]]\nname = "one"\nroot = "acme.domain.internal"\npublic = false\nallowed_dependencies = []\n'
         self.assert_rejected(
             "internal package 'one' must be a directory with __init__.py, "
             "not the single file 'acme.domain.internal'"
         )
         # The namespace package owns no descendants, so nothing encloses a package below it.
         self.write("src/acme/plugins/__init__.py", "")
-        self.policy = valid + '[[packages]]\nname = "plugins"\nroot = "acme.plugins"\npublic = false\n'
+        self.policy = (
+            valid
+            + '[[packages]]\nname = "plugins"\nroot = "acme.plugins"\npublic = false\nallowed_dependencies = []\n'
+        )
         self.assert_rejected("internal package 'plugins' has no role and no enclosing package")
 
     def test_budgets_and_the_contract_hold_for_internal_packages(self) -> None:
@@ -1697,7 +1831,7 @@ public = false
 
     def test_internal_package_may_not_become_global(self) -> None:
         self.nest()
-        internal = 'root = "acme.domain.store"\npublic = true\n'
+        internal = 'root = "acme.domain.store"\npublic = true\nallowed_dependencies = []\n'
         roled = 'root = "acme.domain.store"\nrole = "adapter"\npublic = true\n'
         self.policy = self.policy.replace(internal, roled)
         self.commit()
@@ -1757,7 +1891,7 @@ public = false
         self.write("src/acme/domain/part/__init__.py", "")
         self.write("src/acme/domain/part/api.py", "")
         self.write("src/acme/domain/part/internal.py", code(698))
-        self.policy += '[[packages]]\nname = "part"\nroot = "acme.domain.part"\npublic = true\n'
+        self.policy += '[[packages]]\nname = "part"\nroot = "acme.domain.part"\npublic = true\nallowed_dependencies = []\n'
         self.package_lines(**{"domain.part": 1000})
         self.assert_passes()
 

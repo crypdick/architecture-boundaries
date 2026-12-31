@@ -22,9 +22,10 @@ code, not find a spelling the checker misses.
 
 Every module has one owning package and every package has one role, declared in
 `architecture.toml`. Every cross-package import must pass two independent gates: the
-target is the package's public module, and the importer's role may depend on the
-target's role. A package too large for one API is partitioned into internal
-packages, each behind its own API and hidden from the rest of the repository.
+target is the package's public module, and the dependency direction is allowed.
+Roles govern imports between global packages. A package too large for one API
+is partitioned into internal packages, each behind its own API and hidden from
+the rest of the repository. These packages declare dependencies on their siblings.
 Budgets then cap how wide each API and how large each package may grow.
 
 Requires Python 3.11+ and Git. No third-party runtime dependencies.
@@ -36,14 +37,14 @@ Add the hook to `prek.toml`, pinned to a release tag:
 ```toml
 [[repos]]
 repo = "https://github.com/crypdick/architecture-boundaries"
-rev = "v9.0.0"
+rev = "v10.0.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
 
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+https://github.com/crypdick/architecture-boundaries@v9.0.0" architecture-boundaries
+uvx --from "git+https://github.com/crypdick/architecture-boundaries@v10.0.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
@@ -60,9 +61,34 @@ Start from [examples/architecture.toml](examples/architecture.toml). Fix
 classification errors first, then record reviewed debt in a baseline. No command
 generates a baseline: every exception is written and justified by hand.
 
-### Upgrading from v8
+### Upgrading from v9
 
-Set `version = 9` in the policy and any baseline. Run the checker and review each
+Set `version = 10` in the policy and any baseline. Add `allowed_dependencies`
+to every package without a role, including private ones. Start with `[]`. Review
+each `architecture-internal-dependency` finding: move misplaced dependencies
+or name the sibling whose API the importing branch needs. For example:
+
+```toml
+[[packages]]
+name = "inbox"
+root = "app.core.inbox"
+public = true
+allowed_dependencies = ["storage"]
+
+[[packages]]
+name = "storage"
+root = "app.core.storage"
+public = true
+allowed_dependencies = []
+```
+
+If `app.core.inbox` contains another internal package, an import from there
+to `app.core.storage.api` uses the same `inbox` → `storage` grant. The enclosing
+`app.core` package itself can import either child's API without a grant.
+
+#### Also upgrading from v8
+
+Run the checker and review each
 `architecture-unused-export` finding. Remove names that only the owning package
 needs from `__all__`; the implementation can stay. For consumers outside the scan,
 name the exact export and explain who uses it in the policy:
@@ -142,7 +168,7 @@ These are rules, not options.
   three-line bug fix fails the check.
 - **No star imports.** `from x import *` fails in every scanned module, whatever
   it imports from.
-- **Same-role peers are strangers.** Packages of one role may not import each
+- **Same-role peers are strangers.** Global packages of one role may not import each
   other. A role cannot list itself in `allowed_dependencies`; peers that must
   share code move it into a role both may depend on.
 - **Big packages nest.** A package declared without a role is internal to the
@@ -151,9 +177,12 @@ These are rules, not options.
   imported by its enclosing package and by packages nested in that package at any
   depth, and by nobody else. So a package sees one level down: not what its
   internal packages nest in turn.
-- **Roles gate only between anchors.** The direction gate, same-role rule
-  included, applies when importer and target have different anchors. Under one
-  anchor, visibility and the package DAG order the packages.
+- **Roles gate only between anchors.** Role restrictions, including the
+  same-role rule, apply when importer and target have different anchors.
+- **Siblings declare their dependencies.** Under one anchor, an import between
+  branches needs an explicit grant at the first point where the branches
+  diverge. The grant is directed, not transitive. Unused grants and cycles in
+  the declared graph fail. No baseline or composition root bypasses this rule.
 - **Nothing imports upward.** A package may not import any module of a package it
   is nested in, facade included. Shared code moves into a sibling internal
   package. No baseline records one, and composition roots are not exempt.
@@ -167,8 +196,8 @@ These are rules, not options.
   counts where its two ends part: between their anchors, or between the two
   packages nested directly in the deepest package holding both. So an internal
   package's imports are also those of every package it is nested in.
-- **Composition roots are exact, private, and used.** Only they bypass the two
-  gates and the contract, for internal packages too. A root cannot be a public
+- **Composition roots are exact, private, and used.** Only they bypass visibility,
+  role restrictions and the `__all__` contract. A root cannot be a public
   module. Only another root may import one, even inside its own package, so
   exempt imports cannot be passed back out. A root whose imports would all pass
   without the exemption fails as stale.
@@ -195,7 +224,7 @@ These are rules, not options.
 
 Unknown fields, malformed types, duplicate list entries, and stale declarations fail.
 
-- `version`: integer equal to the checker's major version, `9` for release 9.x.
+- `version`: integer equal to the checker's major version, `10` for release 10.x.
   Any other value fails. Upgrading to a new major means reviewing its release
   notes and setting the number by hand; see [Ratchet](#ratchet).
 - `source_roots`: nonempty array of `{path, module, exclude?}`. Paths are exact
@@ -214,7 +243,7 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
 - `roles`: nonempty table. Each role has `allowed_dependencies`, an exact list of
   other role names, and optional `violation_guidance` shown when another role
   wrongly imports it. A role may not list itself.
-- `packages`: array of `{name, root, role?, public, include_descendants?}`.
+- `packages`: array of `{name, root, public, role?, allowed_dependencies?, include_descendants?}`.
   Roots are unique exact modules. The deepest root owns a module's descendants
   unless `include_descendants = false`. `public` is a boolean: `true` exposes the
   one public module, which must exist and belong to the package, and `false`
@@ -222,11 +251,15 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
   root must be a directory with `__init__.py`, and its enclosing package is the
   package that would own that root were the internal package not declared;
   having none fails. The enclosing package may itself be internal.
+  A package must declare exactly one of `role` (global) or `allowed_dependencies`
+  (internal). The latter is an exact list of other internal package **names**
+  sharing the same immediate enclosing package. Do not list roots, role names,
+  parents or children. Use `[]` for no sibling dependencies.
 - `package_families`: optional array of `{name, root_pattern, role, public}`.
   The only wildcard is a one-level `namespace.*`, expanding real package
   directories. Empty families fail. A family's packages always have a role.
 - `composition_roots`: optional exact module list. These modules bypass visibility,
-  direction, and the `__all__` contract, but not ownership, budgets, package
+  role restrictions and the `__all__` contract, but not sibling grants, ownership, budgets, package
   cycles, upward imports, or the reflection rule. None may be a public module, only
   another root may import one, and each must make at least one import that needs
   the exemption.
@@ -268,7 +301,7 @@ stale or reduced entries fail. Changing either role invalidates the entry. An
 internal package is recorded under its anchor's role.
 
 ```toml
-version = 9 # the checker's major version, as in the policy
+version = 10 # the checker's major version, as in the policy
 
 [[violations]]
 importer = "app.adapter.api"
@@ -338,6 +371,12 @@ after the branch forked. Relative to each commit:
 - `api_max_exports` may not rise. `root_module_max_inbound_importers` and
   `package_max_lines` may not rise or be removed.
 - A role that existed at the commit may not gain an `allowed_dependencies` entry.
+- Two existing internal packages may not gain a directed dependency between
+  them. Each policy resolves its own names to package roots before comparison,
+  so renaming a package cannot redirect a grant. A new package may declare
+  dependencies on existing siblings and be named by them: extracting shared
+  code needs both directions of change. Once both roots exist, their grants
+  can only shrink.
 - A `violations` entry may not gain an import, and no entry may appear.
 - A `root_module_inbound_imports` or `api_exports` count may not rise, and no
   entry may appear.
@@ -434,7 +473,7 @@ which roles its modules may import; the ratchet does not hold it.
 Nothing tells a sensible partition from a mechanical one. Moving `part.py` to
 `part/__init__.py` keeps its import name and makes it a directory, so one internal
 package per file passes the line budget wherever the files form no cycle, declare
-`__all__`, and import nothing from the package they are nested in.
+their dependencies and `__all__`, and import nothing from the package they are nested in.
 
 ## Develop
 

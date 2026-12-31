@@ -55,6 +55,8 @@ class DeclaredPackage:
     """``None`` for an internal package, which takes the role of the package enclosing it."""
     public: bool
     include_descendants: bool = True
+    allowed: frozenset[str] = frozenset()
+    """Sibling package names; only internal packages declare this list."""
 
 
 @dataclass(frozen=True)
@@ -200,7 +202,10 @@ def _reject_public_modules(entry: object, where: str) -> None:
 def _package(entry: object, where: str, roles: dict[str, Role]) -> DeclaredPackage:
     _reject_public_modules(entry, where)
     required = {"name", "root", "public"}
-    item = schema.table(entry, where, required | {"role", "include_descendants"}, required)
+    item = schema.mapping(entry, where)
+    if "role" not in item:
+        required.add("allowed_dependencies")
+    schema.table(item, where, required | {"role", "include_descendants"}, required)
     return DeclaredPackage(
         name=schema.module_name(item["name"], f"{where}.name"),
         root=schema.module_name(item["root"], f"{where}.root"),
@@ -208,6 +213,9 @@ def _package(entry: object, where: str, roles: dict[str, Role]) -> DeclaredPacka
         public=schema.boolean(item["public"], f"{where}.public"),
         include_descendants=schema.boolean(
             item.get("include_descendants", True), f"{where}.include_descendants"
+        ),
+        allowed=frozenset(
+            schema.module_names(item.get("allowed_dependencies", []), f"{where}.allowed_dependencies")
         ),
     )
 
