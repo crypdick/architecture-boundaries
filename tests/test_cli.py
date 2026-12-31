@@ -1588,6 +1588,221 @@ public = false
         self.assertIn(marker + "[]", self.policy)
         self.policy = self.policy.replace(marker + "[]", marker + f'["{target}"]')
 
+    def test_one_layer_pattern_constrains_two_domains_independently_of_sibling_grants(self) -> None:
+        layers = {
+            "types": [],
+            "policy": ["types"],
+            "ports": ["types"],
+            "service": ["types", "policy", "ports"],
+            "runtime": ["types", "service", "ports"],
+            "interface": ["types", "service"],
+        }
+        for layer, targets in layers.items():
+            self.policy += f"[patterns.layered.layers.{layer}]\nallowed_dependencies = {targets!r}\n"
+        for domain in ("conversations", "workflows"):
+            self.policy += f'[domains.{domain}]\npattern = "layered"\n'
+            for layer, targets in layers.items():
+                name = f"{domain}_{layer}"
+                siblings = [f"{domain}_{target}" for target in targets]
+                self.policy += (
+                    f'[[packages]]\nname = "{name}"\nroot = "acme.domain.{name}"\npublic = true\n'
+                    f'domain = "{domain}"\nlayer = "{layer}"\nallowed_dependencies = {siblings!r}\n'
+                )
+                self.write(f"src/acme/domain/{name}/__init__.py", "")
+                imports = "".join(f"from ..{target} import api\n" for target in siblings)
+                self.write(f"src/acme/domain/{name}/api.py", imports)
+        self.assert_passes()
+        # Keep all package grants intact. An indirect path via service is not a direct grant.
+        self.policy = self.policy.replace("['types', 'service', 'ports']", "['types', 'service']")
+        output = self.assert_rejected(
+            "src/acme/domain/conversations_runtime/api.py:3: architecture-pattern:",
+            "src/acme/domain/workflows_runtime/api.py:3: architecture-pattern:",
+        )
+        self.assertNotIn("architecture-internal-dependency", output)
+
+    def assign_layer(self, package: str, domain: str, layer: str) -> None:
+        marker = f'name = "{package}"\n'
+        self.assertIn(marker, self.policy)
+        self.policy = self.policy.replace(marker, marker + f'domain = "{domain}"\nlayer = "{layer}"\n')
+
+    def press_pattern(self) -> None:
+        self.policy += """
+[patterns.press.layers.proof]
+allowed_dependencies = []
+[patterns.press.layers.print]
+allowed_dependencies = ["proof"]
+[domains.books]
+pattern = "press"
+[domains.news]
+pattern = "press"
+"""
+
+    def test_pattern_inheritance_is_not_a_new_layer_or_a_way_out(self) -> None:
+        self.nest()
+        self.press_pattern()
+        self.assign_layer("store", "books", "print")
+        self.assign_layer("rules", "books", "proof")
+        self.write("src/acme/domain/store/internal.py", "import acme.domain.store.index.api\n")
+        self.write(
+            "src/acme/domain/store/index/deep.py",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from ...rules import api\n",
+        )
+        self.assertNotIn("architecture-pattern", self.assert_rejected("architecture-internal-dependency"))
+        self.allow_sibling("store", "rules")
+        self.assert_passes()
+        self.policy = self.policy.replace('layer = "proof"', 'layer = "print"')
+        self.assert_rejected(
+            "src/acme/domain/store/index/deep.py:3: architecture-pattern:", "type-checking-import"
+        )
+
+    def test_pattern_contract_needs_a_domain_edge_and_the_public_module(self) -> None:
+        self.press_pattern()
+        self.assign_layer("adapter", "news", "print")
+        self.assign_layer("domain", "books", "proof")
+        self.write("src/acme/adapter/api.py", "import acme.domain.api\n")
+        self.write("src/acme/entry.py", "import acme.domain.api\n")
+        self.policy += 'allowed_dependencies = ["books"]\n'
+        self.assert_rejected(
+            "src/acme/adapter/api.py:1: architecture-pattern:", "src/acme/entry.py:1: architecture-pattern:"
+        )
+        self.policy = self.policy.replace('layer = "proof"', 'layer = "proof"\ncontract = true')
+        self.assert_passes()
+        allowed = self.policy
+        self.policy = allowed.replace('allowed_dependencies = ["books"]', "")
+        self.assert_rejected(
+            "src/acme/adapter/api.py:1: architecture-pattern:", "domain 'news' does not allow domain 'books'"
+        )
+        self.policy = allowed
+        self.configure('composition_roots = ["acme.entry"]')
+        self.write("src/acme/entry.py", EXEMPT_IMPORT)
+        self.assertNotIn("architecture-visibility", self.assert_rejected("architecture-pattern"))
+        # Entering through the contract module cannot expose its unlisted names either.
+        self.write("src/acme/entry.py", "from acme.domain.api import Contract\n")
+        self.assert_rejected("src/acme/entry.py:1: architecture-api-contract:", "Contract")
+
+    def test_pattern_family_contract_does_not_expose_nested_packages(self) -> None:
+        self.press_pattern()
+        self.policy += """
+[[package_families]]
+name = "editions"
+root_pattern = "acme.editions.*"
+role = "domain"
+public = true
+domain = "books"
+layer = "proof"
+contract = true
+[[packages]]
+name = "index"
+root = "acme.editions.local.index"
+public = true
+allowed_dependencies = []
+"""
+        for filename in ("__init__", "api", "index/__init__", "index/api"):
+            self.write(f"src/acme/editions/local/{filename}.py", "")
+        self.write("src/acme/editions/national/__init__.py", "")
+        self.write("src/acme/editions/national/api.py", "")
+        self.write("src/acme/entry.py", "import acme.editions.local.api\n")
+        self.assert_passes()
+        held = self.policy
+        self.configure('composition_roots = ["acme.entry"]')
+        self.write("src/acme/entry.py", "import acme.editions.local.index.api\n")
+        self.assert_rejected("architecture-pattern", "public contract")
+        self.policy = held
+        self.write("src/acme/entry.py", "")
+        # Each family member owns its own unit. Its child cannot silently become another one.
+        self.write("src/acme/editions/local/api.py", "import acme.editions.national.api\n")
+        self.assert_rejected("architecture-pattern", "does not allow layer 'proof'")
+        self.write("src/acme/editions/local/api.py", "")
+        self.commit()
+        self.assign_layer("index", "books", "proof")
+        self.assert_rejected("architecture-ratchet:", "acme.editions.local.index")
+        self.policy = held
+        self.assign_layer("index", "news", "print")
+        self.assert_rejected("architecture-policy", "must stay in that domain")
+        self.policy = held.replace(
+            "public = true\nallowed_dependencies = []", 'public = true\nrole = "domain"'
+        )
+        self.assert_rejected("architecture-policy", "must stay in that domain")
+
+    def test_pattern_role_grants_only_narrow_existing_permissions(self) -> None:
+        self.press_pattern()
+        self.assign_layer("adapter", "news", "print")
+        self.write("src/acme/adapter/api.py", "import acme.domain.api\n")
+        self.assertNotIn(
+            "architecture-direction", self.assert_rejected("architecture-pattern", "external role 'domain'")
+        )
+        self.policy = self.policy.replace(
+            "[patterns.press.layers.print]",
+            '[patterns.press.layers.print]\nallowed_roles = ["domain", "adapter"]',
+        )
+        self.assert_passes()
+        self.write("src/acme/adapter/api.py", "import acme.entry\n")
+        self.assertNotIn("architecture-pattern", self.assert_rejected("architecture-direction"))
+
+    def test_pattern_schema_and_declared_cycles(self) -> None:
+        self.press_pattern()
+        self.assign_layer("adapter", "news", "print")
+        self.assign_layer("domain", "books", "proof")
+        valid = self.policy
+        for setting, fragment in (
+            ('allowed_dependencies = ["ghost"]', "ghost"),
+            ('allowed_dependencies = ["news"]', "itself"),
+            ('allowed_dependencies = ["books", "books"]', "duplicate"),
+            ('allowed_layers = ["proof"]', "unknown field"),
+        ):
+            with self.subTest(setting=setting):
+                self.policy = valid + setting
+                self.assert_config_error(fragment)
+        for marker, invalid, fragment in (
+            ('layer = "print"', "", "layer"),
+            ('layer = "print"', 'layer = "print"\ncontract = 1', "must be a boolean"),
+            (
+                'name = "entry"',
+                'name = "entry"\ndomain = "books"\nlayer = "proof"\ncontract = true',
+                "public",
+            ),
+            ('layer = "print"', 'layer = "ghost"', "ghost"),
+            ('domain = "news"', 'domain = "ghost"', "ghost"),
+            ('pattern = "press"', 'pattern = "ghost"', "ghost"),
+            ('["proof"]', '["ghost"]', "ghost"),
+            ('["proof"]', '["print"]', "itself"),
+            ('["proof"]', '["proof"]\nallowed_roles = ["ghost"]', "ghost"),
+        ):
+            with self.subTest(invalid=invalid):
+                self.policy = valid.replace(marker, invalid)
+                self.assert_config_error(fragment)
+        self.policy = valid.replace(
+            "proof]\nallowed_dependencies = []", 'proof]\nallowed_dependencies = ["print"]'
+        )
+        self.assert_rejected("architecture-cycle", "print -> proof -> print")
+        self.policy = valid.replace("[domains.books]", '[domains.books]\nallowed_dependencies = ["news"]')
+        self.policy += 'allowed_dependencies = ["books"]\n'
+        self.assert_rejected("architecture-cycle", "books -> news -> books")
+
+    def test_pattern_ratchet_holds_assignments_contracts_and_permissions(self) -> None:
+        self.commit()
+        self.press_pattern()
+        self.assign_layer("adapter", "news", "print")
+        self.assign_layer("domain", "books", "proof")
+        self.assert_passes()
+        self.commit()
+        held = self.policy
+        for marker, replacement in (
+            ('domain = "news"\nlayer = "print"', ""),
+            ('layer = "print"', 'layer = "proof"'),
+            ('layer = "proof"', 'layer = "proof"\ncontract = true'),
+            ("[domains.news]", '[domains.news]\nallowed_dependencies = ["books"]'),
+            ("[patterns.press.layers.print]", '[patterns.press.layers.print]\nallowed_roles = ["domain"]'),
+        ):
+            with self.subTest(replacement=replacement):
+                self.policy = held.replace(marker, replacement)
+                self.assert_rejected("architecture-ratchet:")
+        self.policy = held.replace('["proof"]', "[]")
+        self.assert_passes()
+        self.commit()
+        self.policy = held
+        self.assert_rejected("architecture-ratchet:")
+
     def test_internal_dependencies_must_name_exact_siblings(self) -> None:
         self.nest()
         valid = self.policy

@@ -16,9 +16,15 @@ if TYPE_CHECKING:
 
 
 def policy_cycles(policy: Policy) -> list[Diagnostic]:
-    """Check role names and sibling package names in separate namespaces."""
+    """Check each kind of allowed edge in its own namespace."""
     roles = {name: role.allowed for name, role in policy.roles.items()}
     internal = {entry.name: entry.allowed for entry in policy.packages if entry.role is None}
+    domains = {name: domain.allowed for name, domain in policy.domains.items()}
+    graphs = [("", roles), ("internal package ", internal), ("domain ", domains)]
+    for pattern, layers in policy.patterns.items():
+        graphs.append(
+            (f"pattern {pattern!r} layer ", {name: layer.allowed for name, layer in layers.items()})
+        )
     return [
         Diagnostic(
             policy.path.as_posix(),
@@ -26,7 +32,7 @@ def policy_cycles(policy: Policy) -> list[Diagnostic]:
             "architecture-cycle",
             f"{label}allowed dependency graph contains {' -> '.join(cycle)}",
         )
-        for label, graph in (("", roles), ("internal package ", internal))
+        for label, graph in graphs
         for cycle in _cycles(graph)
     ]
 

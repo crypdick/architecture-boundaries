@@ -26,7 +26,9 @@ target is the package's public module, and the dependency direction is allowed.
 Roles govern imports between global packages. A package too large for one API
 is partitioned into internal packages, each behind its own API and hidden from
 the rest of the repository. These packages declare dependencies on their siblings.
-Budgets then cap how wide each API and how large each package may grow.
+[Layer patterns](#layer-patterns) can further restrict those imports across
+many domains without prescribing a directory layout. Budgets cap how wide
+each API and how large each package may grow.
 
 Requires Python 3.11+ and Git. No third-party runtime dependencies.
 
@@ -37,14 +39,14 @@ Add the hook to `prek.toml`, pinned to a release tag:
 ```toml
 [[repos]]
 repo = "https://github.com/crypdick/architecture-boundaries"
-rev = "v10.0.0"
+rev = "v10.1.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
 
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+https://github.com/crypdick/architecture-boundaries@v10.0.0" architecture-boundaries
+uvx --from "git+https://github.com/crypdick/architecture-boundaries@v10.1.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
@@ -60,6 +62,54 @@ cannot reach the base ref exits 2. In GitHub Actions, check out with
 Start from [examples/architecture.toml](examples/architecture.toml). Fix
 classification errors first, then record reviewed debt in a baseline. No command
 generates a baseline: every exception is written and justified by hand.
+
+### Layer patterns
+
+Starting in 10.1, keep `version = 10` and add a pattern when several domains
+should follow the same import rules. Existing policies need no edits. Choose
+your own names. No directory names or layers are built in.
+
+For example, two domains share a rule: an endpoint may call a service, but only
+the service may import an unassigned storage adapter. In this excerpt, `app.core`
+already owns both packages and its role permits imports from the `storage` role.
+
+```toml
+[patterns.request.layers.endpoint]
+allowed_dependencies = ["service"]
+
+[patterns.request.layers.service]
+allowed_dependencies = []
+allowed_roles = ["storage"]
+
+[domains.orders]
+pattern = "request"
+allowed_dependencies = ["inventory"]
+
+[domains.inventory]
+pattern = "request"
+
+[[packages]]
+name = "orders_http"
+root = "app.core.orders_http"
+public = true
+allowed_dependencies = ["place_order"]
+domain = "orders"
+layer = "endpoint"
+
+[[packages]]
+name = "place_order"
+root = "app.core.place_order"
+public = true
+allowed_dependencies = []
+domain = "orders"
+layer = "service"
+```
+
+`orders_http` can import `place_order.api`: both the sibling grant and the layer
+rule allow it. Importing the storage adapter directly fails with
+`architecture-pattern` even if the role allows it. Assign inventory packages
+to the same pattern with `domain = "inventory"`. Code in the orders domain can
+import only designated inventory contracts. It still needs sibling grants.
 
 ### Upgrading from v9
 
@@ -149,7 +199,8 @@ These are rules, not options.
 - **`__all__` is the contract.** Another package may take only names a public
   module lists in `__all__`, whether by `from pkg.api import name` or by attribute
   access. Of the dunder names, only `__name__`, `__doc__`, `__file__`, `__all__`,
-  and `__version__` are open. The owning package and composition roots are exempt.
+  and `__version__` are open. The owning package is exempt.
+  Composition roots are exempt unless entering another domain's contract.
 - **Every export has a consumer.** Another scanned package must take the name
   by `from` import or attribute access. Aliases, re-exports, type-only imports,
   internal packages and composition roots count. Importing the module alone
@@ -183,6 +234,8 @@ These are rules, not options.
   branches needs an explicit grant at the first point where the branches
   diverge. The grant is directed, not transitive. Unused grants and cycles in
   the declared graph fail. No baseline or composition root bypasses this rule.
+- **Patterns only narrow permissions.** A pattern violation cannot be baselined.
+  Composition roots and type-only imports follow the same pattern rules.
 - **Nothing imports upward.** A package may not import any module of a package it
   is nested in, facade included. Shared code moves into a sibling internal
   package. No baseline records one, and composition roots are not exempt.
@@ -258,8 +311,32 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
 - `package_families`: optional array of `{name, root_pattern, role, public}`.
   The only wildcard is a one-level `namespace.*`, expanding real package
   directories. Empty families fail. A family's packages always have a role.
+- `patterns.<name>.layers.<layer>`: each pattern defines a nonempty set of layers.
+  Each layer requires `allowed_dependencies` (other layers in that pattern)
+  and may list `allowed_roles` (roles of targets outside all domains, default
+  `[]`). Layer graphs must be acyclic. A domain need not use every layer.
+- `domains.<name>`: names a `pattern` and optionally lists other domains in
+  `allowed_dependencies` (default `[]`). The domain graph must be acyclic.
+- Both `packages` and `package_families` accept `domain` and `layer` together.
+  A public package with both may set `contract = true` (default false).
+  Each explicit assignment starts a separate unit, one per family member.
+  Nested internal packages inherit the enclosing unit unless they declare
+  their own. Nested packages cannot change domains; a nested package with
+  its own role must declare its assignment if its parent has one.
+
+  | Import | Additional requirement |
+  |---|---|
+  | Within one unit, or neither package in a domain | None |
+  | Distinct units of one domain | Direct layer edge. Same-layer peers cannot import each other. |
+  | Domain to unassigned package | Target role in the importing layer's `allowed_roles` |
+  | Between domains | Direct domain edge and target's public contract |
+  | Unassigned package into a domain | Target's public contract |
+
+  A contract exposes only the declaring package's public module and exported
+  names, not its descendants. It does not make an internal package global.
 - `composition_roots`: optional exact module list. These modules bypass visibility,
-  role restrictions and the `__all__` contract, but not sibling grants, ownership, budgets, package
+  role restrictions and ordinary `__all__` checks, but not patterns, domain
+  contracts, sibling grants, ownership, budgets, package
   cycles, upward imports, or the reflection rule. None may be a public module, only
   another root may import one, and each must make at least one import that needs
   the exemption.
@@ -371,6 +448,10 @@ after the branch forked. Relative to each commit:
 - `api_max_exports` may not rise. `root_module_max_inbound_importers` and
   `package_max_lines` may not rise or be removed.
 - A role that existed at the commit may not gain an `allowed_dependencies` entry.
+- Existing domains keep their pattern. Domain and layer dependency lists and
+  layer role grants may only shrink. Packages can adopt a pattern, but once
+  assigned, each root keeps its unit, domain and layer, including inherited
+  assignments. A non-contract in a domain cannot become a contract.
 - Two existing internal packages may not gain a directed dependency between
   them. Each policy resolves its own names to package roots before comparison,
   so renaming a package cannot redirect a grant. A new package may declare

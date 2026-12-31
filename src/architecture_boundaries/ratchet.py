@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from .discovery import SourceModule
-    from .ownership import Ownership
+    from .ownership import Ownership, Package
 
 _DEFAULT_BASES = ("origin/main", "main")
 _HUMAN = "only a human committing with --no-verify may loosen it"
@@ -179,8 +179,8 @@ def _git(root: Path, *arguments: str) -> bytes | None:
 def _loosened_grants(then: _State, now: _State) -> Iterator[str]:
     before = _grants(then.policy)
     for where, names in _grants(now.policy).items():
-        # A role created since the commit had no dependencies there to compare with.
-        if where.startswith("roles.") and where not in before:
+        # A new role, domain or layer had no permissions there to compare with.
+        if where.startswith(("roles.", "domains.", "patterns.")) and where not in before:
             continue
         for name in sorted(names - before.get(where, set())):
             yield f"{where} gained {name!r}, which it did not hold at {then.label}"
@@ -202,6 +202,15 @@ def _grants(policy: dict[str, Any]) -> dict[str, set[str]]:
     }
     for name, role in _table(policy.get("roles")).items():
         grants[f"roles.{name}.allowed_dependencies"] = set(_strings(_table(role).get("allowed_dependencies")))
+    for name, domain in _table(policy.get("domains")).items():
+        grants[f"domains.{name!r}.pattern"] = set(_strings([_table(domain).get("pattern")]))
+        grants[f"domains.{name!r}.allowed_dependencies"] = set(
+            _strings(_table(domain).get("allowed_dependencies"))
+        )
+    for name, pattern in _table(policy.get("patterns")).items():
+        for key, layer in _table(_table(pattern).get("layers")).items():
+            for field in ("allowed_dependencies", "allowed_roles"):
+                grants[f"patterns.{name!r}.layers.{key!r}.{field}"] = set(_strings(_table(layer).get(field)))
     return grants
 
 
@@ -236,7 +245,7 @@ def _redrawn_packages(then: _State, modules: dict[str, SourceModule], ownership:
     for source, target in sorted(ownership.internal_edges - _committed_edges(then.policy)):
         if source in before and target in before:
             yield f"internal package {source!r} gained dependency {target!r} since {then.label}"
-    for root, (role, public, owned_descendants) in sorted(before.items()):
+    for root, entry in sorted(before.items()):
         # A package may go when its code goes.
         if root not in modules:
             continue
@@ -247,6 +256,8 @@ def _redrawn_packages(then: _State, modules: dict[str, SourceModule], ownership:
                 "so another package would absorb its modules"
             )
             continue
+        yield from _reassigned(package, before, then.label)
+        role = entry.get("role")
         # Inside one global package's tree no role gate applies, so dropping a role loosens too.
         if package.enclosing is None and package.role != role:
             was = "was internal" if role is None else f"had role {role!r}"
@@ -259,11 +270,30 @@ def _redrawn_packages(then: _State, modules: dict[str, SourceModule], ownership:
                 f"internal package {root!r} was nested in {_enclosing(root, before)!r} at {then.label} "
                 f"and is now nested in {package.enclosing.root!r}"
             )
-        if package.public_module and not public:
+        if package.public_module and entry.get("public") is not True:
             yield f"package {root!r} was private at {then.label} and now exposes a public module"
-        if package.include_descendants != owned_descendants:
+        if package.include_descendants != (entry.get("include_descendants") is not False):
             change = "now owns" if package.include_descendants else "no longer owns"
             yield f"package {root!r} {change} its descendants, unlike at {then.label}"
+
+
+def _reassigned(package: Package, before: dict[str, dict[str, Any]], label: str) -> Iterator[str]:
+    """Hold the layer unit, including an assignment inherited by an unmarked internal."""
+    root = package.root
+    entry = before[root]
+    while "domain" not in entry and "role" not in entry:
+        parent = _enclosing(root, before)
+        if parent is None:
+            return
+        root, entry = parent, before[parent]
+    domain, layer = entry.get("domain"), entry.get("layer")
+    if not isinstance(domain, str) or not isinstance(layer, str):
+        return
+    current = package.assignment
+    if current is None or (current.root, current.domain, current.layer) != (root, domain, layer):
+        yield f"package {package.root!r} no longer belongs to {root!r} in domain {domain!r}, layer {layer!r} as at {label}"
+    elif root == package.root and current.contract and entry.get("contract") is not True:
+        yield f"package {root!r} was not a domain contract at {label}"
 
 
 def _committed_edges(policy: dict[str, Any]) -> set[tuple[str, str]]:
@@ -283,11 +313,11 @@ def _committed_edges(policy: dict[str, Any]) -> set[tuple[str, str]]:
     }
 
 
-def _enclosing(root: str, packages: dict[str, tuple[object, bool, bool]]) -> str | None:
+def _enclosing(root: str, packages: dict[str, dict[str, Any]]) -> str | None:
     """Return the root of the nearest package above ``root`` that owned its descendants."""
     candidate = root.rpartition(".")[0]
     while candidate:
-        if candidate in packages and packages[candidate][2]:
+        if candidate in packages and packages[candidate].get("include_descendants") is not False:
             return candidate
         candidate = candidate.rpartition(".")[0]
     return None
@@ -313,30 +343,24 @@ def _source_roots(policy: dict[str, Any]) -> dict[tuple[str, str], str]:
     return roots
 
 
-def _packages(
-    policy: dict[str, Any], modules: dict[str, SourceModule]
-) -> dict[str, tuple[object, bool, bool]]:
-    """Map each package root a policy declares to its role, whether it is public, and whether it owns descendants.
-
-    The role is ``None`` for an internal package.
+def _packages(policy: dict[str, Any], modules: dict[str, SourceModule]) -> dict[str, dict[str, Any]]:
+    """Map each package root to the policy entry that declared it.
 
     A family is expanded over today's tree: what matters is which of today's
     packages the committed policy would have declared.
     """
-    packages: dict[str, tuple[object, bool, bool]] = {}
+    packages: dict[str, dict[str, Any]] = {}
     for entry in _tables(policy.get("packages")):
         if isinstance(root := entry.get("root"), str):
-            public = entry.get("public") is True
-            packages[root] = (entry.get("role"), public, entry.get("include_descendants") is not False)
+            packages[root] = entry
     for family in _tables(policy.get("package_families")):
         pattern = family.get("root_pattern")
         if not isinstance(pattern, str) or not pattern.endswith(".*"):
             continue
         prefix = pattern.removesuffix(".*")
-        public = family.get("public") is True
         for module in modules.values():
             if module.is_package and module.name.rpartition(".")[0] == prefix:
-                packages.setdefault(module.name, (family.get("role"), public, True))
+                packages.setdefault(module.name, family)
     return packages
 
 
