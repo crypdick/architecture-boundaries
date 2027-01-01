@@ -556,11 +556,12 @@ namespace-call restriction applies only to public modules.
 
 The origin check follows top-level imports, simple aliases and literal loaders
 through private helpers. A known foreign class or function cannot be exposed
-in a literal list, tuple, set or dictionary, as a class attribute, as a public
+as a reference to one of its declared methods, in a literal
+list, tuple, set or dictionary, as a class attribute, as a public
 instance field assigned directly in `__init__`, or by a function or method whose
 sole statement returns that reference. At those same sites a contract cannot
 expose a direct construction of a class from another assigned, non-contract
-unit. Calling operations and constructing public result types remain legal.
+unit or inherit from such a class, including through a generic base. Calling operations and constructing public result types remain legal.
 The checker does not infer arbitrary data flow, mutations or factory results. Test
 the authority of injected objects and returned data separately.
 

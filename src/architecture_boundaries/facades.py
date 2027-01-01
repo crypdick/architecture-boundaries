@@ -171,6 +171,14 @@ def _foreign_origin(
         seen.add((symbol, kind))
         module, _, attribute = symbol.rpartition(".")
         if module not in imports:
+            # Class members are not modules. Follow facade aliases back to a
+            # declared method, without treating data constants as capabilities.
+            parent, _, owner = module.rpartition(".")
+            if kind != "call" and parent in imports and (cls := imports[parent].bindings.get(owner)):
+                if cls.alias:
+                    pending.append((f"{cls.alias}.{attribute}", kind))
+                elif attribute in cls.methods:
+                    pending.append((module, "reference"))
             continue
         binding = imports[module].bindings.get(attribute)
         target = ownership.owners[module].assignment
@@ -180,7 +188,7 @@ def _foreign_origin(
             # A known class from a hidden unit is not a result contract.
             # Ordinary operation calls, and public data constructors, remain legal.
             if (
-                kind == "call"
+                kind in {"call", "base"}
                 and binding
                 and binding.definition == "class"
                 and source

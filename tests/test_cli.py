@@ -1627,6 +1627,45 @@ allowed_contracts.runtime = ["acme.domain.conversations_runtime"]
                     f"src/acme/domain/{name}/api.py",
                     "".join(f"from ..{target} import api\n" for target in siblings),
                 )
+        # Exercise entry through real operations as well as all module edges.
+        self.policy += """
+[[packages]]
+name = "http"
+root = "acme.domain.http"
+public = true
+allowed_dependencies = ["workflows_runtime"]
+[[packages]]
+name = "provider"
+root = "acme.domain.provider"
+public = true
+allowed_dependencies = ["workflows_types"]
+"""
+        for adapter in ("http", "provider"):
+            self.write(f"src/acme/domain/{adapter}/__init__.py", "")
+        self.write("src/acme/domain/http/api.py", "from ..workflows_runtime.api import launch\n")
+        self.write("src/acme/domain/provider/api.py", "from ..workflows_types.api import Request\n")
+        for layer, addition in {
+            "types": "class Request: pass\n__all__ = ['Request']\n",
+            "service": "def admit(request): return True\n__all__ = ['admit']\n",
+            "runtime": (
+                "from ..workflows_service.api import admit\n"
+                "def launch(request): return admit(request)\n__all__ = ['launch']\n"
+            ),
+        }.items():
+            self.write(
+                f"src/acme/domain/workflows_{layer}/api.py",
+                "".join(f"from ..{name} import api\n" for name in imports[f"workflows_{layer}"]) + addition,
+            )
+        self.assert_passes()
+        prior = self.policy
+        self.policy = self.policy.replace(
+            'allowed_dependencies = ["workflows_runtime"]',
+            'allowed_dependencies = ["workflows_runtime", "workflows_service"]',
+        )
+        self.write("src/acme/domain/http/shortcut.py", "from ..workflows_service.api import admit\n")
+        self.assert_rejected("http/shortcut.py:1: architecture-pattern:")
+        self.policy = prior
+        self.write("src/acme/domain/http/shortcut.py", "")
         self.assert_passes()
 
         # Hold visibility, sibling and domain grants open. Only the importing layer changes.
@@ -1717,7 +1756,7 @@ allowed_contracts.runtime = ["acme.domain.conversations_runtime"]
             with self.subTest(body=body):
                 self.write("src/acme/adapter/internal.py", f"from ..domain.api import erase\n{body}\n")
                 self.assert_passes()
-        self.write("src/acme/domain/api.py", "class Vault: pass\n__all__ = ['Vault']\n")
+        self.write("src/acme/domain/api.py", "class Vault:\n    def erase(self): pass\n__all__ = ['Vault']\n")
         for body in (
             "class relay:\n    def __init__(self, root): self.store = Vault(root)",
             "class relay:\n    def __init__(instance): instance.read: object = Vault",
@@ -1726,6 +1765,15 @@ allowed_contracts.runtime = ["acme.domain.conversations_runtime"]
             "class relay: store = Vault()",
             "make = Vault\ndef relay(): return make()",
             "relay = Vault()",
+            "class relay(Vault): pass",
+            "class relay:\n    from ..domain.api import Vault as store",
+            "class relay:\n    from ..domain.api import Vault as _v\n    store = _v",
+            "class relay(Vault[int]): pass",
+            "class relay: op = staticmethod(Vault.erase)",
+            "relay = Vault.erase",
+            "def relay(): return Vault.erase",
+            "def relay(): return Vault().erase",
+            "class relay:\n    def __init__(self): self.op = Vault().erase",
         ):
             with self.subTest(body=body):
                 self.write("src/acme/adapter/internal.py", f"from ..domain.api import Vault\n{body}\n")
@@ -1734,6 +1782,10 @@ allowed_contracts.runtime = ["acme.domain.conversations_runtime"]
             "class relay:\n    def __init__(self): self._store = Vault()",
             "class relay:\n    def __init__(self, Vault): self.store = Vault()",
             "def relay(): return Vault().read()",
+            "def relay(): return Vault().erase()",
+            "class relay(list[Vault]): pass",
+            "class relay:\n    from ..domain.api import Vault as _v",
+            "def relay(Vault): return Vault().erase",
         ):
             with self.subTest(body=body):
                 self.write("src/acme/adapter/internal.py", f"from ..domain.api import Vault\n{body}\n")
