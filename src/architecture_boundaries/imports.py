@@ -87,8 +87,8 @@ class Binding:
     """Origin of an alias and references exposed by a literal or local definition."""
 
     alias: str | None = None
-    definition: bool = False
-    references: tuple[str, ...] = ()
+    definition: Literal["class", "function"] | None = None
+    references: tuple[tuple[str, Literal["reference", "call"]], ...] = ()
 
 
 def scan_imports(modules: dict[str, SourceModule]) -> tuple[dict[str, ModuleImports], list[Diagnostic]]:
@@ -172,8 +172,8 @@ def _references(
     bound: dict[str, Binding],
     module: SourceModule,
     shadowed: frozenset[str] = frozenset(),
-) -> Iterator[str]:
-    """References handed back intact. Calling a function does not expose it."""
+) -> Iterator[tuple[str, Literal["reference", "call"]]]:
+    """Track literal references separately from calls that might construct an instance."""
     if isinstance(value, ast.Tuple | ast.List | ast.Set):
         for item in value.elts:
             yield from _references(item, bound, module, shadowed)
@@ -194,7 +194,13 @@ def _references(
     elif (ref := _reference(value, bound, module)) and not any(
         isinstance(node, ast.Name) and node.id in shadowed for node in ast.walk(value)
     ):
-        yield ref
+        yield ref, "reference"
+    elif (
+        isinstance(value, ast.Call)
+        and (constructor := _reference(value.func, bound, module))
+        and not any(isinstance(node, ast.Name) and node.id in shadowed for node in ast.walk(value.func))
+    ):
+        yield constructor, "call"
 
 
 def _assign(target: ast.expr, value: ast.expr, bound: dict[str, Binding], module: SourceModule) -> None:
@@ -216,17 +222,41 @@ def _assign(target: ast.expr, value: ast.expr, bound: dict[str, Binding], module
                     bound[node.id] = Binding()
 
 
+def _instance_fields(
+    method: ast.FunctionDef | ast.AsyncFunctionDef, bound: dict[str, Binding], module: SourceModule
+) -> Iterator[tuple[str, Literal["reference", "call"]]]:
+    """A public attribute hands every caller the value assigned to the instance."""
+    positional = method.args.posonlyargs + method.args.args
+    if not positional:
+        return
+    args = frozenset(arg.arg for arg in ast.walk(method.args) if isinstance(arg, ast.arg))
+    for statement in method.body:
+        if not isinstance(statement, ast.Assign | ast.AnnAssign) or statement.value is None:
+            continue
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        if any(
+            isinstance(target, ast.Attribute)
+            and not target.attr.startswith("_")
+            and isinstance(target.value, ast.Name)
+            and target.value.id == positional[0].arg
+            for target in targets
+        ):
+            yield from _references(statement.value, bound, module, args)
+
+
 def _exposed(
     definition: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef,
     bound: dict[str, Binding],
     module: SourceModule,
-) -> Iterator[str]:
+) -> Iterator[tuple[str, Literal["reference", "call"]]]:
     if isinstance(definition, ast.ClassDef):
         for member in definition.body:
             if isinstance(member, ast.Assign | ast.AnnAssign) and member.value is not None:
                 yield from _references(member.value, bound, module)
             elif isinstance(member, ast.FunctionDef | ast.AsyncFunctionDef):
                 yield from _exposed(member, bound, module)
+                if member.name == "__init__":
+                    yield from _instance_fields(member, bound, module)
         return
     body = definition.body[1:] if ast.get_docstring(definition) is not None else definition.body
     if len(body) == 1 and isinstance(body[0], ast.Return) and body[0].value:
@@ -255,7 +285,8 @@ def _top_level_bindings(tree: ast.Module, module: SourceModule) -> dict[str, Bin
             bound[statement.name.id] = Binding()
         elif isinstance(statement, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
             bound[statement.name] = Binding(
-                definition=True, references=tuple(_exposed(statement, bound, module))
+                definition="class" if isinstance(statement, ast.ClassDef) else "function",
+                references=tuple(_exposed(statement, bound, module)),
             )
     return bound
 

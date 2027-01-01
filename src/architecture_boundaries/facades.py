@@ -162,25 +162,38 @@ def _foreign_origin(
 ) -> str | None:
     """Direct aliases expose any binding. Embedded references expose known operations."""
     source = ownership.owners[public].assignment
-    pending = [(f"{public}.{name}", False)]
+    pending = [(f"{public}.{name}", "alias")]
     seen = set()
     while pending:
-        symbol, embedded = pending.pop()
-        if (symbol, embedded) in seen:
+        symbol, kind = pending.pop()
+        if (symbol, kind) in seen:
             continue
-        seen.add((symbol, embedded))
+        seen.add((symbol, kind))
         module, _, attribute = symbol.rpartition(".")
         if module not in imports:
             continue
         binding = imports[module].bindings.get(attribute)
-        if source != ownership.owners[module].assignment and (
-            not embedded or (binding and binding.definition)
-        ):
-            return symbol
+        target = ownership.owners[module].assignment
+        if source != target:
+            if kind == "alias" or (kind == "reference" and binding and binding.definition):
+                return symbol
+            # A known class from a hidden unit is not a result contract.
+            # Ordinary operation calls, and public data constructors, remain legal.
+            if (
+                kind == "call"
+                and binding
+                and binding.definition == "class"
+                and source
+                and source.contract
+                and target
+                and not target.contract
+            ):
+                return symbol
         if binding:
             if binding.alias:
-                pending.append((binding.alias, embedded))
-            pending.extend((ref, True) for ref in binding.references)
+                pending.append((binding.alias, kind))
+            if kind != "call":
+                pending.extend(binding.references)
     return None
 
 
