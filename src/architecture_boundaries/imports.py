@@ -15,7 +15,16 @@ if TYPE_CHECKING:
 
     from .discovery import SourceModule
 
-Exposure = tuple[str, Literal["reference", "call", "base"]]
+
+@dataclass(frozen=True)
+class RecordFields:
+    """Only a known record constructor exposes its arguments, not an arbitrary call."""
+
+    constructor: str
+    values: tuple[Exposure, ...]
+
+
+Exposure = tuple[str, Literal["reference", "call", "base"]] | RecordFields
 ImportKind = Literal["runtime-import", "type-checking-import", "attribute-access"]
 
 _LITERAL_LOADERS = frozenset(
@@ -89,6 +98,7 @@ class Binding:
 
     alias: str | None = None
     definition: Literal["class", "function"] | None = None
+    record: bool = False
     methods: frozenset[str] = frozenset()
     references: tuple[Exposure, ...] = ()
 
@@ -176,7 +186,12 @@ def _references(
     shadowed: frozenset[str] = frozenset(),
 ) -> Iterator[Exposure]:
     """Track literal references separately from calls that might construct an instance."""
-    if isinstance(value, ast.Tuple | ast.List | ast.Set):
+    if isinstance(value, ast.Name) and value.id in shadowed:
+        yield from bound.get(value.id, Binding()).references
+    elif isinstance(value, ast.IfExp):
+        yield from _references(value.body, bound, module, shadowed)
+        yield from _references(value.orelse, bound, module, shadowed)
+    elif isinstance(value, ast.Tuple | ast.List | ast.Set):
         for item in value.elts:
             yield from _references(item, bound, module, shadowed)
     elif isinstance(value, ast.Dict):
@@ -211,6 +226,24 @@ def _references(
         and not any(isinstance(node, ast.Name) and node.id in shadowed for node in ast.walk(value.func))
     ):
         yield constructor, "call"
+        yield from _fields(value, constructor, bound, module, shadowed)
+
+
+def _fields(
+    value: ast.Call,
+    constructor: str,
+    bound: dict[str, Binding],
+    module: SourceModule,
+    shadowed: frozenset[str],
+) -> Iterator[Exposure]:
+    args = [*value.args, *(keyword.value for keyword in value.keywords)]
+    fields = tuple(ref for arg in args for ref in _references(arg, bound, module, shadowed))
+    if constructor in {"types.SimpleNamespace", "functools.partial", "builtins.dict"} or (
+        isinstance(value.func, ast.Name) and value.func.id == "dict" and "dict" not in bound
+    ):
+        yield from fields
+    elif fields:
+        yield RecordFields(constructor, fields)
 
 
 def _assign(target: ast.expr, value: ast.expr, bound: dict[str, Binding], module: SourceModule) -> None:
@@ -240,6 +273,7 @@ def _instance_fields(
     if not positional:
         return
     args = frozenset(arg.arg for arg in ast.walk(method.args) if isinstance(arg, ast.arg))
+    bound = {k: v for k, v in bound.items() if k not in args}
     for statement in method.body:
         if not isinstance(statement, ast.Assign | ast.AnnAssign) or statement.value is None:
             continue
@@ -281,10 +315,68 @@ def _exposed(
                 if member.name == "__init__":
                     yield from _instance_fields(member, bound, module)
         return
-    body = definition.body[1:] if ast.get_docstring(definition) is not None else definition.body
-    if len(body) == 1 and isinstance(body[0], ast.Return) and body[0].value:
-        args = frozenset(arg.arg for arg in ast.walk(definition.args) if isinstance(arg, ast.arg))
-        yield from _references(body[0].value, bound, module, args)
+    args = frozenset(arg.arg for arg in ast.walk(definition.args) if isinstance(arg, ast.arg))
+    yield from _returned(definition.body, {k: v for k, v in bound.items() if k not in args}, module, args)
+
+
+def _returned(
+    body: list[ast.stmt], scope: dict[str, Binding], module: SourceModule, local: frozenset[str]
+) -> Iterator[Exposure]:
+    """Follow straight-line aliases and inspect returns inside control flow, not nested definitions."""
+    for statement in body:
+        if isinstance(statement, ast.Return):
+            if statement.value:
+                yield from _references(statement.value, scope, module, local)
+            break
+        if isinstance(statement, ast.Assign | ast.AnnAssign) and statement.value is not None:
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            names = [target.id for target in targets if isinstance(target, ast.Name)]
+            if names:
+                refs = tuple(dict.fromkeys(_references(statement.value, scope, module, local)))
+                for name in names:
+                    scope[name] = Binding(references=refs)
+                local = local.union(names)
+        elif isinstance(statement, ast.ImportFrom):
+            base = absolute_base(statement, module)
+            for item in statement.names:
+                name = item.asname or item.name
+                scope[name] = Binding(f"{base}.{item.name}")
+                local = local.difference({name})
+        else:
+            for block in _blocks(statement):
+                yield from _returned(block, scope.copy(), module, local)
+
+
+def _blocks(statement: ast.stmt) -> Iterator[list[ast.stmt]]:
+    """Each suite gets its own copy of the straight-line bindings."""
+    if isinstance(statement, ast.If | ast.For | ast.AsyncFor | ast.While | ast.Try | ast.TryStar):
+        yield statement.body
+        yield statement.orelse
+        if isinstance(statement, ast.Try | ast.TryStar):
+            yield statement.finalbody
+            for handler in statement.handlers:
+                yield handler.body
+    elif isinstance(statement, ast.With | ast.AsyncWith):
+        yield statement.body
+    elif isinstance(statement, ast.Match):
+        for case in statement.cases:
+            yield case.body
+
+
+def _public_record(node: ast.ClassDef, bound: dict[str, Binding], module: SourceModule) -> bool:
+    """A dataclass with only private dependencies is not a public record."""
+    return any(
+        _reference(d.func if isinstance(d, ast.Call) else d, bound, module) == "dataclasses.dataclass"
+        for d in node.decorator_list
+    ) and (
+        bool(node.bases)
+        or any(
+            isinstance(field, ast.AnnAssign)
+            and isinstance(field.target, ast.Name)
+            and not field.target.id.startswith("_")
+            for field in node.body
+        )
+    )
 
 
 def _top_level_bindings(tree: ast.Module, module: SourceModule) -> dict[str, Binding]:
@@ -309,6 +401,7 @@ def _top_level_bindings(tree: ast.Module, module: SourceModule) -> dict[str, Bin
         elif isinstance(statement, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
             bound[statement.name] = Binding(
                 definition="class" if isinstance(statement, ast.ClassDef) else "function",
+                record=isinstance(statement, ast.ClassDef) and _public_record(statement, bound, module),
                 methods=frozenset(
                     member.name
                     for member in statement.body

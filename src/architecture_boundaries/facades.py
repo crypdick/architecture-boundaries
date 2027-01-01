@@ -6,12 +6,14 @@ import ast
 from typing import TYPE_CHECKING
 
 from .diagnostics import Diagnostic
-from .imports import importable_names
+from .imports import RecordFields, importable_names
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from .baseline import Baseline
     from .discovery import SourceModule
-    from .imports import Binding, ModuleImports
+    from .imports import Binding, Exposure, ModuleImports
     from .ownership import Ownership
     from .policy import Policy
 
@@ -157,6 +159,30 @@ def _foreign_exports(
     return diagnostics
 
 
+def _record(symbol: str, imports: dict[str, ModuleImports]) -> bool:
+    seen = set()
+    while symbol not in seen:
+        seen.add(symbol)
+        module, _, name = symbol.rpartition(".")
+        if module not in imports or not (binding := imports[module].bindings.get(name)):
+            return False
+        if not binding.alias:
+            return binding.record
+        symbol = binding.alias
+    return False
+
+
+def _exposures(
+    references: tuple[Exposure, ...], imports: dict[str, ModuleImports]
+) -> Iterator[tuple[str, str]]:
+    for reference in references:
+        if isinstance(reference, RecordFields):
+            if _record(reference.constructor, imports):
+                yield from _exposures(reference.values, imports)
+        else:
+            yield reference
+
+
 def _foreign_origin(
     public: str, name: str, ownership: Ownership, imports: dict[str, ModuleImports]
 ) -> str | None:
@@ -201,7 +227,7 @@ def _foreign_origin(
             if binding.alias:
                 pending.append((binding.alias, kind))
             if kind != "call":
-                pending.extend(binding.references)
+                pending.extend(_exposures(binding.references, imports))
     return None
 
 
