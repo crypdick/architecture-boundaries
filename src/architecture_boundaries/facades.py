@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import ast
-import sys
 from typing import TYPE_CHECKING
 
 from .diagnostics import Diagnostic
-from .imports import absolute_base, importable_names
+from .imports import importable_names
 
 if TYPE_CHECKING:
     from .baseline import Baseline
     from .discovery import SourceModule
-    from .imports import ModuleImports
+    from .imports import Binding, ModuleImports
     from .ownership import Ownership
     from .policy import Policy
 
@@ -40,7 +39,9 @@ def check_star_imports(
     ]
 
 
-def read_facades(modules: dict[str, SourceModule], ownership: Ownership) -> tuple[Exports, list[Diagnostic]]:
+def read_facades(
+    modules: dict[str, SourceModule], ownership: Ownership, imports: dict[str, ModuleImports]
+) -> tuple[Exports, list[Diagnostic]]:
     """Read ``__all__`` from every public module, reporting any that is not one literal list of real names."""
     importable = importable_names(modules)
     exports: Exports = {}
@@ -56,7 +57,7 @@ def read_facades(modules: dict[str, SourceModule], ownership: Ownership) -> tupl
         names, problems = _declared_exports(tree)
         exports[name] = names
         if names is not None:
-            problems = _unreal_exports(tree, module, names, importable)
+            problems = _unreal_exports(imports[name].bindings, module, names, importable)
         diagnostics.extend(
             Diagnostic(module.path.as_posix(), line, "architecture-api-all", message)
             for line, message in problems
@@ -103,18 +104,85 @@ def check_contracts(
             diagnostics.append(
                 Diagnostic(modules[importer].path.as_posix(), use.line, "architecture-api-contract", message)
             )
-    # One module held by an exported class, container, or function would carry every name in it.
-    for public in exports.keys() & imports.keys():
-        for line, held in imports[public].module_values:
-            message = (
-                f"public module {public!r} uses {held} as a value "
-                "-- a public module may only read attributes of a module, never pass, store, or return it"
-            )
-            diagnostics.append(
-                Diagnostic(modules[public].path.as_posix(), line, "architecture-api-module", message)
-            )
+    diagnostics.extend(_module_values(modules, ownership, imports, exports))
+    if policy.domains:
+        diagnostics.extend(_foreign_exports(modules, ownership, imports, exports))
     diagnostics.extend(_unused_exports(policy, modules, exports, consumed))
     return diagnostics, exempt
+
+
+def _module_values(
+    modules: dict[str, SourceModule],
+    ownership: Ownership,
+    imports: dict[str, ModuleImports],
+    exports: Exports,
+) -> list[Diagnostic]:
+    """A whole module carries every name in it, even those not in the contract."""
+    diagnostics = []
+    for importer, found in imports.items():
+        for line, held in found.module_values:
+            target = ownership.owners.get(held)
+            if importer not in exports and (
+                not target or target.assignment == ownership.owners[importer].assignment
+            ):
+                continue
+            value = f"the namespace {held}" if held.endswith("()") else f"the module {held!r}"
+            message = (
+                f"{importer!r} uses {value} as a value "
+                "-- public modules and imports across layer units must read attributes, never pass, store, or return modules"
+            )
+            diagnostics.append(
+                Diagnostic(modules[importer].path.as_posix(), line, "architecture-api-module", message)
+            )
+    return diagnostics
+
+
+def _foreign_exports(
+    modules: dict[str, SourceModule],
+    ownership: Ownership,
+    imports: dict[str, ModuleImports],
+    exports: Exports,
+) -> list[Diagnostic]:
+    diagnostics = []
+    for public, names in exports.items():
+        for name, line in (names or {}).items():
+            if origin := _foreign_origin(public, name, ownership, imports):
+                message = (
+                    f"{public!r} exposes {origin!r} through {name!r} across layer units "
+                    "-- export local operations, not another unit's bindings"
+                )
+                diagnostics.append(
+                    Diagnostic(modules[public].path.as_posix(), line, "architecture-api-origin", message)
+                )
+    return diagnostics
+
+
+def _foreign_origin(
+    public: str, name: str, ownership: Ownership, imports: dict[str, ModuleImports]
+) -> str | None:
+    """Trace aliases across local helpers; a direct return matters only for a known class or function."""
+    source = ownership.owners[public].assignment
+    seen = set()
+    symbol: str | None = f"{public}.{name}"
+    returned = False
+    while symbol and symbol not in seen:
+        seen.add(symbol)
+        module, _, attribute = symbol.rpartition(".")
+        if module not in imports:
+            break
+        binding = imports[module].bindings.get(attribute)
+        if source != ownership.owners[module].assignment and (
+            not returned or (binding and binding.definition)
+        ):
+            return symbol
+        if binding is None:
+            break
+        if binding.returns and not returned:
+            returned = True
+            symbol = binding.returns
+        else:
+            symbol = binding.alias
+    return None
 
 
 def _unused_exports(
@@ -219,16 +287,17 @@ def _declared_exports(tree: ast.Module) -> tuple[dict[str, int] | None, list[tup
 
 
 def _unreal_exports(
-    tree: ast.Module, module: SourceModule, names: dict[str, int], importable: set[str]
+    bound: dict[str, Binding], module: SourceModule, names: dict[str, int], importable: set[str]
 ) -> list[tuple[int, str]]:
     """Reject exported names that nothing binds, and names that hand callers a whole scanned module."""
-    bound = _top_level_bindings(tree, module, importable)
     problems = []
     for name, line in names.items():
         submodule = f"{module.name}.{name}"
         # A package's submodule replaces any same-named attribute once it is imported.
-        target = submodule if module.is_package and submodule in importable else bound.get(name)
-        if target is not None:
+        target = bound[name].alias if name in bound else None
+        if module.is_package and submodule in importable:
+            target = submodule
+        if target in importable:
             message = (
                 f"__all__ lists {name!r}, which is the module {target!r} "
                 "-- export the names callers need, not the module that holds them"
@@ -242,46 +311,6 @@ def _unreal_exports(
             continue
         problems.append((line, message))
     return problems
-
-
-def _top_level_bindings(
-    tree: ast.Module, module: SourceModule, importable: set[str]
-) -> dict[str, str | None]:
-    """Map each name a top-level statement binds to the scanned module it denotes, if any."""
-    bound: dict[str, str | None] = {}
-
-    def scanned(name: str | None) -> str | None:
-        return name if name in importable else None
-
-    def denoted(value: ast.expr | None) -> str | None:
-        if isinstance(value, ast.Name):
-            return bound.get(value.id)
-        if isinstance(value, ast.Attribute) and (parent := denoted(value.value)):
-            return scanned(f"{parent}.{value.attr}")
-        return None
-
-    for statement in tree.body:
-        if isinstance(statement, ast.Import):
-            for alias in statement.names:
-                top = alias.name.partition(".")[0]
-                bound[alias.asname or top] = scanned(alias.name if alias.asname else top)
-        elif isinstance(statement, ast.ImportFrom):
-            base = absolute_base(statement, module)
-            for alias in statement.names:
-                bound[alias.asname or alias.name] = scanned(base and f"{base}.{alias.name}")
-        elif isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            bound[statement.name] = None
-        elif sys.version_info >= (3, 12) and isinstance(statement, ast.TypeAlias):
-            bound[statement.name.id] = None
-        elif isinstance(statement, ast.Assign | ast.AnnAssign) and statement.value is not None:
-            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-            for target in targets:
-                # Only a plain alias keeps the module; unpacking binds whatever the value holds.
-                target_module = denoted(statement.value) if isinstance(target, ast.Name) else None
-                bound.update(
-                    {node.id: target_module for node in ast.walk(target) if isinstance(node, ast.Name)}
-                )
-    return bound
 
 
 def _string_literals(value: ast.expr | None) -> list[tuple[str, int]] | None:

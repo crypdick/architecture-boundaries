@@ -207,6 +207,12 @@ def _grants(policy: dict[str, Any]) -> dict[str, set[str]]:
         grants[f"domains.{name!r}.allowed_dependencies"] = set(
             _strings(_table(domain).get("allowed_dependencies"))
         )
+        # One set per domain, including empty sets: a new layer key must not escape the ratchet.
+        grants[f"domains.{name!r}.allowed_contracts"] = {
+            f"{layer} -> {root}"
+            for layer, roots in _table(_table(domain).get("allowed_contracts")).items()
+            for root in _strings(roots)
+        }
     for name, pattern in _table(policy.get("patterns")).items():
         for key, layer in _table(_table(pattern).get("layers")).items():
             for field in ("allowed_dependencies", "allowed_roles"):

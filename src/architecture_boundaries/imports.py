@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -76,6 +77,16 @@ class ModuleImports:
     symbol_uses: tuple[SymbolUse, ...]
     module_values: tuple[tuple[int, str], ...]
     """Line and module of each scanned module used as a value, not as the base of an attribute."""
+    bindings: dict[str, Binding]
+
+
+@dataclass(frozen=True)
+class Binding:
+    """An imported or assigned alias, or a local definition with an optional direct return."""
+
+    alias: str | None = None
+    definition: bool = False
+    returns: str | None = None
 
 
 def scan_imports(modules: dict[str, SourceModule]) -> tuple[dict[str, ModuleImports], list[Diagnostic]]:
@@ -115,6 +126,7 @@ def scan_imports(modules: dict[str, SourceModule]) -> tuple[dict[str, ModuleImpo
             (*visitor.first_party, *reached),
             tuple(sorted(SymbolUse(*use) for use in visitor.symbol_uses)),
             tuple(sorted(visitor.module_values)),
+            _top_level_bindings(tree, module),
         )
     return scanned, diagnostics
 
@@ -136,6 +148,69 @@ def absolute_base(node: ast.ImportFrom, module: SourceModule) -> str | None:
         return importlib.util.resolve_name("." * node.level + (node.module or ""), package)
     except ImportError:
         return None
+
+
+def _reference(node: ast.expr | None, bound: dict[str, Binding], module: SourceModule) -> str | None:
+    if isinstance(node, ast.Name):
+        binding = bound.get(node.id)
+        return (binding.alias if binding else None) or f"{module.name}.{node.id}"
+    if isinstance(node, ast.Attribute) and (base := _reference(node.value, bound, module)):
+        return f"{base}.{node.attr}"
+    if isinstance(node, ast.Call):
+        loader = _reference(node.func, bound, module)
+        if isinstance(node.func, ast.Name) and node.func.id == "__import__":
+            loader = "__import__"
+        if loader in _LITERAL_LOADERS and (target := _literal_target(loader, node)):
+            return target.partition(".")[0] if loader.endswith("__import__") else target.replace(":", ".")
+    return None
+
+
+def _top_level_bindings(tree: ast.Module, module: SourceModule) -> dict[str, Binding]:
+    """Keep the direct origin of a facade symbol, including hops through a private module."""
+    bound: dict[str, Binding] = {}
+
+    for statement in tree.body:
+        if isinstance(statement, ast.Import):
+            for alias in statement.names:
+                top = alias.name.partition(".")[0]
+                bound[alias.asname or top] = Binding(alias.name if alias.asname else top)
+        elif isinstance(statement, ast.ImportFrom):
+            base = absolute_base(statement, module)
+            for alias in statement.names:
+                bound[alias.asname or alias.name] = Binding(f"{base}.{alias.name}")
+        elif isinstance(statement, ast.Assign | ast.AnnAssign) and statement.value is not None:
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            for target in targets:
+                # Unpacking binds names but does not keep the whole right-hand side.
+                origin = _reference(statement.value, bound, module) if isinstance(target, ast.Name) else None
+                bound.update(
+                    {
+                        node.id: Binding(origin)
+                        for node in ast.walk(target)
+                        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+                    }
+                )
+        elif sys.version_info >= (3, 12) and isinstance(statement, ast.TypeAlias):
+            bound[statement.name.id] = Binding()
+        elif isinstance(statement, ast.ClassDef):
+            bound[statement.name] = Binding(definition=True)
+        elif isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef):
+            bound[statement.name] = Binding(
+                definition=True, returns=_reference(_direct_return(statement), bound, module)
+            )
+    return bound
+
+
+def _direct_return(function: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.expr | None:
+    """Only a bare reference to a global, not a parameter or the result of a call."""
+    body = function.body[1:] if ast.get_docstring(function) is not None else function.body
+    if len(body) != 1 or not isinstance(body[0], ast.Return):
+        return None
+    value = body[0].value
+    if not isinstance(value, ast.Name | ast.Attribute):
+        return None
+    args = {arg.arg for arg in ast.walk(function.args) if isinstance(arg, ast.arg)}
+    return None if any(isinstance(node, ast.Name) and node.id in args for node in ast.walk(value)) else value
 
 
 def _bindings(tree: ast.AST, module: SourceModule) -> dict[str, set[str]]:
@@ -229,7 +304,7 @@ class _ImportVisitor(ast.NodeVisitor):
         self.reflections: set[tuple[int, str]] = set()
         """Line and attribute of each namespace read through an imported first-party name."""
         self.module_values: set[tuple[int, str]] = set()
-        """Line and description of each module, or namespace holding one, used as a value."""
+        """Line and dotted module name or namespace call used as a value."""
         self._in_class_body = False
         self._attribute_bases: dict[int, str] = {}
         """Attribute chain read from each call result, keyed by identity of the call."""
@@ -283,7 +358,7 @@ class _ImportVisitor(ast.NodeVisitor):
     def _note_bound(self, line: int, name: str) -> None:
         # An import in a class body stores what it binds as an attribute of the class.
         if self._in_class_body and name in self._importable:
-            self.module_values.add((line, f"the module {name!r}"))
+            self.module_values.add((line, name))
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
@@ -325,9 +400,7 @@ class _ImportVisitor(ast.NodeVisitor):
             if path in _dotted_names(node, self._bindings) or any(name.endswith(f".{path}") for name in bound)
         )
         if not base:
-            self.module_values.update(
-                (node.lineno, f"the module {name!r}") for name in bound & self._importable
-            )
+            self.module_values.update((node.lineno, name) for name in bound & self._importable)
 
     def visit_Name(self, node: ast.Name) -> None:
         # Reached only for a name that is not the root of an attribute chain.
@@ -360,7 +433,7 @@ class _ImportVisitor(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         if not node.args:
             self.module_values.update(
-                (node.lineno, f"the namespace {name}()")
+                (node.lineno, f"{name}()")
                 for name in _dotted_names(node.func, self._bindings)
                 if name.removeprefix("builtins.") in _NAMESPACES
             )
@@ -378,7 +451,7 @@ class _ImportVisitor(ast.NodeVisitor):
                 if reached is not None:
                     self.reached.add((node.lineno, reached))
             elif returned in self._importable:
-                self.module_values.add((node.lineno, f"the module {returned!r}"))
+                self.module_values.add((node.lineno, returned))
             if loader == "pkgutil.resolve_name":
                 # Both "pkg.mod:attr" and "pkg.mod.attr" import the longest module the name spells,
                 # but the part before a colon must itself be a module.

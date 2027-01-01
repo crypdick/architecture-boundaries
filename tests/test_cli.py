@@ -1591,39 +1591,152 @@ public = false
     def test_one_layer_pattern_constrains_two_domains_independently_of_sibling_grants(self) -> None:
         layers = {
             "types": [],
-            "policy": ["types"],
-            "ports": ["types"],
-            "service": ["types", "policy", "ports"],
-            "runtime": ["types", "service", "ports"],
-            "interface": ["types", "service"],
+            "config": ["types"],
+            "repo": ["types"],
+            "service": ["types", "config", "repo"],
+            "runtime": ["types", "service"],
+            "interface": ["types", "runtime"],
         }
         for layer, targets in layers.items():
             self.policy += f"[patterns.layered.layers.{layer}]\nallowed_dependencies = {targets!r}\n"
+        self.policy += """
+[domains.conversations]
+pattern = "layered"
+[domains.workflows]
+pattern = "layered"
+allowed_dependencies = ["conversations"]
+allowed_contracts.types = ["acme.domain.conversations_types"]
+allowed_contracts.runtime = ["acme.domain.conversations_runtime"]
+"""
+        imports: dict[str, list[str]] = {}
         for domain in ("conversations", "workflows"):
-            self.policy += f'[domains.{domain}]\npattern = "layered"\n'
             for layer, targets in layers.items():
                 name = f"{domain}_{layer}"
                 siblings = [f"{domain}_{target}" for target in targets]
+                contract = layer in {"types", "runtime"}
+                if domain == "workflows" and contract:
+                    siblings.append(f"conversations_{layer}")
+                imports[name] = siblings
                 self.policy += (
                     f'[[packages]]\nname = "{name}"\nroot = "acme.domain.{name}"\npublic = true\n'
-                    f'domain = "{domain}"\nlayer = "{layer}"\nallowed_dependencies = {siblings!r}\n'
+                    f'domain = "{domain}"\nlayer = "{layer}"\ncontract = {str(contract).lower()}\n'
+                    f"allowed_dependencies = {siblings!r}\n"
                 )
                 self.write(f"src/acme/domain/{name}/__init__.py", "")
-                imports = "".join(f"from ..{target} import api\n" for target in siblings)
-                self.write(f"src/acme/domain/{name}/api.py", imports)
+                self.write(
+                    f"src/acme/domain/{name}/api.py",
+                    "".join(f"from ..{target} import api\n" for target in siblings),
+                )
         self.assert_passes()
-        # Keep all package grants intact. An indirect path via service is not a direct grant.
-        self.policy = self.policy.replace("['types', 'service', 'ports']", "['types', 'service']")
+
+        # Hold visibility, sibling and domain grants open. Only the importing layer changes.
+        self.policy = self.policy.replace(
+            "contract = true\nallowed_dependencies = ['conversations_types']",
+            "contract = true\nallowed_dependencies = ['conversations_types', 'conversations_runtime']",
+        )
+        self.write(
+            "src/acme/domain/workflows_types/check.py",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from ..conversations_runtime import api\n",
+        )
         output = self.assert_rejected(
-            "src/acme/domain/conversations_runtime/api.py:3: architecture-pattern:",
-            "src/acme/domain/workflows_runtime/api.py:3: architecture-pattern:",
+            "workflows_types/check.py:3: architecture-pattern:", "type-checking-import"
         )
         self.assertNotIn("architecture-internal-dependency", output)
+
+        # Exercise every ordered pair. Even when sibling or cycle checks also fail,
+        # the pattern gate must independently diagnose exactly the forbidden edges.
+        expected = set()
+        for source, permitted in imports.items():
+            path = f"src/acme/domain/{source}/check.py"
+            self.write(path, "".join(f"from ..{target} import api\n" for target in imports))
+            expected.update(
+                f"{path}:{line}"
+                for line, target in enumerate(imports, 1)
+                if target != source and target not in permitted
+            )
+        output = self.assert_rejected("architecture-pattern:")
+        actual = {
+            line.split(": architecture-pattern:")[0]
+            for line in output.splitlines()
+            if ": architecture-pattern:" in line
+        }
+        self.assertEqual(actual, expected)
 
     def assign_layer(self, package: str, domain: str, layer: str) -> None:
         marker = f'name = "{package}"\n'
         self.assertIn(marker, self.policy)
         self.policy = self.policy.replace(marker, marker + f'domain = "{domain}"\nlayer = "{layer}"\n')
+
+    def test_layer_exports_cannot_relay_another_units_symbols(self) -> None:
+        self.press_pattern()
+        self.assign_layer("domain", "books", "proof")
+        self.assign_layer("adapter", "books", "print")
+        self.policy = self.policy.replace('layer = "print"', 'layer = "print"\ncontract = true')
+        self.policy = self.policy.replace(
+            "[roles.domain]", '[roles.start]\nallowed_dependencies=["adapter"]\n[roles.domain]'
+        )
+        self.policy = self.policy.replace(
+            'root = "acme.entry"\nrole = "adapter"', 'root = "acme.entry"\nrole = "start"'
+        )
+        self.write("src/acme/entry.py", "from acme.adapter.api import action\n")
+        self.write("src/acme/domain/api.py", "def erase(): pass\n__all__ = ['erase']\n")
+        self.write("src/acme/adapter/api.py", "from .internal import relay as action\n__all__ = ['action']\n")
+        for source in (
+            "from ..domain.api import erase as relay",
+            "from importlib import import_module as load\nrelay = load('acme.domain.api').erase",
+            "from pkgutil import resolve_name\nrelay = resolve_name('acme.domain.api:erase')",
+            "from ..domain import api as imported\ntemporary = imported.erase\nrelay: object = temporary",
+            "from ..domain.api import erase\n@decorate\nasync def relay(): return erase",
+            "import acme.domain.api as m\ndef relay(): return m.erase",
+        ):
+            with self.subTest(source=source):
+                self.write("src/acme/adapter/internal.py", source + "\n")
+                self.assert_rejected(
+                    "src/acme/adapter/api.py:2: architecture-api-origin:", "acme.domain.api.erase"
+                )
+        self.write(
+            "src/acme/adapter/internal.py", "from ..domain.api import erase\ndef relay(): return erase()\n"
+        )
+        self.assert_passes()
+        # Unassigned facades cannot launder domain exports either.
+        self.policy = self.policy.replace('domain = "books"\nlayer = "print"\ncontract = true\n', "")
+        self.policy = self.policy.replace('layer = "proof"', 'layer = "proof"\ncontract = true')
+        self.write(
+            "src/acme/adapter/api.py", "from acme.domain.api import erase as action\n__all__ = ['action']\n"
+        )
+        self.assert_rejected("architecture-api-origin", "acme.domain.api.erase")
+
+    def test_inherited_unit_can_reexport_local_definitions_and_return_data(self) -> None:
+        self.nest()
+        self.press_pattern()
+        self.assign_layer("domain", "books", "print")
+        self.assign_layer("rules", "books", "proof")
+        self.policy = self.policy.replace('layer = "print"', 'layer = "print"\ncontract = true')
+        self.write("src/acme/domain/rules/api.py", "VERSION = 1\n__all__ = ['VERSION']\n")
+        self.write("src/acme/domain/store/api.py", "class Page: pass\n__all__ = ['Page']\n")
+        self.write(
+            "src/acme/domain/api.py",
+            "from .store.api import Page\nfrom .rules.api import VERSION\ndef version(): return VERSION\n__all__ = ['Page', 'version']\n",
+        )
+        self.write("src/acme/entry.py", "from acme.domain.api import Page, version\n")
+        self.assert_passes()
+
+    def test_private_importers_cannot_pass_another_units_module_as_a_value(self) -> None:
+        self.press_pattern()
+        self.assign_layer("domain", "books", "proof")
+        self.policy = self.policy.replace('layer = "proof"', 'layer = "proof"\ncontract = true')
+        self.write("src/acme/domain/api.py", "def erase(): pass\n__all__ = []\n")
+        for use in ("alias = contract\nalias.erase()", "getattr(contract, 'erase')()", "invoke(contract)"):
+            with self.subTest(use=use):
+                self.write(
+                    "src/acme/adapter/internal.py", f"from acme.domain import api as contract\n{use}\n"
+                )
+                self.assert_rejected("src/acme/adapter/internal.py:2: architecture-api-module:")
+        self.write("src/acme/domain/api.py", "def action(): pass\n__all__ = ['action']\n")
+        self.write(
+            "src/acme/adapter/internal.py", "from acme.domain import api as contract\ncontract.action()\n"
+        )
+        self.assert_passes()
 
     def press_pattern(self) -> None:
         self.policy += """
@@ -1666,6 +1779,8 @@ pattern = "press"
             "src/acme/adapter/api.py:1: architecture-pattern:", "src/acme/entry.py:1: architecture-pattern:"
         )
         self.policy = self.policy.replace('layer = "proof"', 'layer = "proof"\ncontract = true')
+        self.assert_rejected("architecture-pattern", "layer 'print'", "acme.domain")
+        self.policy += 'allowed_contracts = {print = ["acme.domain"]}\n'
         self.assert_passes()
         allowed = self.policy
         self.policy = allowed.replace('allowed_dependencies = ["books"]', "")
@@ -1679,6 +1794,66 @@ pattern = "press"
         # Entering through the contract module cannot expose its unlisted names either.
         self.write("src/acme/entry.py", "from acme.domain.api import Contract\n")
         self.assert_rejected("src/acme/entry.py:1: architecture-api-contract:", "Contract")
+
+    def test_contract_grants_select_source_layer_and_exact_root(self) -> None:
+        self.press_pattern()
+        self.assign_layer("adapter", "news", "print")
+        self.assign_layer("domain", "books", "proof")
+        self.policy = self.policy.replace('layer = "proof"', 'layer = "proof"\ncontract = true')
+        self.policy += 'allowed_dependencies = ["books"]\nallowed_contracts = {print = ["acme.domain"]}\n'
+        self.policy += """
+[[packages]]
+name = "second"
+root = "acme.second"
+public = true
+role = "domain"
+domain = "books"
+layer = "proof"
+contract = true
+"""
+        self.write("src/acme/second.py", "__all__ = []\n")
+        path = "src/acme/adapter/internal.py"
+        allowed = self.policy
+        for source in (
+            "from acme.domain import api\n",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import acme.domain.api\n",
+            "from importlib import import_module\nimport_module('acme.domain.api').__name__\n",
+        ):
+            with self.subTest(source=source):
+                self.policy = allowed
+                self.write(path, source)
+                self.assert_passes()
+                self.policy = allowed.replace('layer = "print"', 'layer = "proof"', 1)
+                self.assert_rejected("architecture-pattern", "layer 'proof'", "acme.domain")
+        self.policy = allowed
+        self.write(path, "import acme.second\n")
+        self.assert_rejected("architecture-pattern", "layer 'print'", "acme.second")
+        self.write(path, "import acme.domain.api\n")
+        self.commit()
+        for wider in ('print = ["acme.domain", "acme.second"]', 'proof = ["acme.domain"]'):
+            self.policy = allowed.replace('print = ["acme.domain"]', wider)
+            self.assert_rejected("architecture-ratchet", "allowed_contracts")
+
+    def test_contract_grants_validate_names_and_cannot_bypass_composition(self) -> None:
+        self.press_pattern()
+        self.assign_layer("adapter", "news", "print")
+        self.assign_layer("domain", "books", "proof")
+        self.policy += 'allowed_dependencies = ["books"]\n'
+        valid = self.policy
+        for grant, problem in (
+            ('ghost = ["acme.domain"]', "unknown layer"),
+            ('proof = ["acme.*"]', "exact dotted"),
+            ('proof = ["acme.domain", "acme.domain"]', "duplicate"),
+        ):
+            self.policy = valid + f"allowed_contracts = {{{grant}}}\n"
+            self.assert_config_error(problem)
+        for root in ("acme.domain", "acme.entry", "acme.missing"):
+            self.policy = valid + f'allowed_contracts = {{print = ["{root}"]}}\n'
+            self.assert_rejected("architecture-policy", root, "contract")
+        self.policy = valid.replace('layer = "proof"', 'layer = "proof"\ncontract = true')
+        self.configure('composition_roots = ["acme.adapter.internal"]')
+        self.write("src/acme/adapter/internal.py", "import acme.domain.api\n")
+        self.assert_rejected("architecture-pattern", "layer 'print'")
 
     def test_pattern_family_contract_does_not_expose_nested_packages(self) -> None:
         self.press_pattern()
