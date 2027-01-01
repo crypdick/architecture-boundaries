@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Literal
 from .diagnostics import Diagnostic
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from .discovery import SourceModule
 
 ImportKind = Literal["runtime-import", "type-checking-import", "attribute-access"]
@@ -82,11 +84,11 @@ class ModuleImports:
 
 @dataclass(frozen=True)
 class Binding:
-    """An imported or assigned alias, or a local definition with an optional direct return."""
+    """Origin of an alias and references exposed by a literal or local definition."""
 
     alias: str | None = None
     definition: bool = False
-    returns: str | None = None
+    references: tuple[str, ...] = ()
 
 
 def scan_imports(modules: dict[str, SourceModule]) -> tuple[dict[str, ModuleImports], list[Diagnostic]]:
@@ -165,6 +167,73 @@ def _reference(node: ast.expr | None, bound: dict[str, Binding], module: SourceM
     return None
 
 
+def _references(
+    value: ast.expr,
+    bound: dict[str, Binding],
+    module: SourceModule,
+    shadowed: frozenset[str] = frozenset(),
+) -> Iterator[str]:
+    """References handed back intact. Calling a function does not expose it."""
+    if isinstance(value, ast.Tuple | ast.List | ast.Set):
+        for item in value.elts:
+            yield from _references(item, bound, module, shadowed)
+    elif isinstance(value, ast.Dict):
+        for entry in (*value.keys, *value.values):
+            if entry:
+                yield from _references(entry, bound, module, shadowed)
+    elif isinstance(value, ast.Starred):
+        yield from _references(value.value, bound, module, shadowed)
+    elif (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id in {"staticmethod", "classmethod"}
+        and value.func.id not in bound
+        and len(value.args) == 1
+    ):
+        yield from _references(value.args[0], bound, module, shadowed)
+    elif (ref := _reference(value, bound, module)) and not any(
+        isinstance(node, ast.Name) and node.id in shadowed for node in ast.walk(value)
+    ):
+        yield ref
+
+
+def _assign(target: ast.expr, value: ast.expr, bound: dict[str, Binding], module: SourceModule) -> None:
+    if isinstance(target, ast.Name):
+        alias = _reference(value, bound, module)
+        references = () if alias else tuple(_references(value, bound, module))
+        bound[target.id] = Binding(alias, references=references)
+    elif isinstance(target, ast.Tuple | ast.List):
+        if (
+            isinstance(value, ast.Tuple | ast.List)
+            and len(target.elts) == len(value.elts)
+            and not any(isinstance(entry, ast.Starred) for entry in (*target.elts, *value.elts))
+        ):
+            for left, right in zip(target.elts, value.elts, strict=True):
+                _assign(left, right, bound, module)
+        else:
+            for node in ast.walk(target):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    bound[node.id] = Binding()
+
+
+def _exposed(
+    definition: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef,
+    bound: dict[str, Binding],
+    module: SourceModule,
+) -> Iterator[str]:
+    if isinstance(definition, ast.ClassDef):
+        for member in definition.body:
+            if isinstance(member, ast.Assign | ast.AnnAssign) and member.value is not None:
+                yield from _references(member.value, bound, module)
+            elif isinstance(member, ast.FunctionDef | ast.AsyncFunctionDef):
+                yield from _exposed(member, bound, module)
+        return
+    body = definition.body[1:] if ast.get_docstring(definition) is not None else definition.body
+    if len(body) == 1 and isinstance(body[0], ast.Return) and body[0].value:
+        args = frozenset(arg.arg for arg in ast.walk(definition.args) if isinstance(arg, ast.arg))
+        yield from _references(body[0].value, bound, module, args)
+
+
 def _top_level_bindings(tree: ast.Module, module: SourceModule) -> dict[str, Binding]:
     """Keep the direct origin of a facade symbol, including hops through a private module."""
     bound: dict[str, Binding] = {}
@@ -181,36 +250,14 @@ def _top_level_bindings(tree: ast.Module, module: SourceModule) -> dict[str, Bin
         elif isinstance(statement, ast.Assign | ast.AnnAssign) and statement.value is not None:
             targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
             for target in targets:
-                # Unpacking binds names but does not keep the whole right-hand side.
-                origin = _reference(statement.value, bound, module) if isinstance(target, ast.Name) else None
-                bound.update(
-                    {
-                        node.id: Binding(origin)
-                        for node in ast.walk(target)
-                        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
-                    }
-                )
+                _assign(target, statement.value, bound, module)
         elif sys.version_info >= (3, 12) and isinstance(statement, ast.TypeAlias):
             bound[statement.name.id] = Binding()
-        elif isinstance(statement, ast.ClassDef):
-            bound[statement.name] = Binding(definition=True)
-        elif isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef):
+        elif isinstance(statement, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
             bound[statement.name] = Binding(
-                definition=True, returns=_reference(_direct_return(statement), bound, module)
+                definition=True, references=tuple(_exposed(statement, bound, module))
             )
     return bound
-
-
-def _direct_return(function: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.expr | None:
-    """Only a bare reference to a global, not a parameter or the result of a call."""
-    body = function.body[1:] if ast.get_docstring(function) is not None else function.body
-    if len(body) != 1 or not isinstance(body[0], ast.Return):
-        return None
-    value = body[0].value
-    if not isinstance(value, ast.Name | ast.Attribute):
-        return None
-    args = {arg.arg for arg in ast.walk(function.args) if isinstance(arg, ast.arg)}
-    return None if any(isinstance(node, ast.Name) and node.id in args for node in ast.walk(value)) else value
 
 
 def _bindings(tree: ast.AST, module: SourceModule) -> dict[str, set[str]]:
