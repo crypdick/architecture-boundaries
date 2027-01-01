@@ -1717,6 +1717,34 @@ allowed_contracts.runtime = ["acme.domain.conversations_runtime"]
             with self.subTest(body=body):
                 self.write("src/acme/adapter/internal.py", f"from ..domain.api import erase\n{body}\n")
                 self.assert_passes()
+        self.write("src/acme/domain/api.py", "class Vault: pass\n__all__ = ['Vault']\n")
+        for body in (
+            "class relay:\n    def __init__(self, root): self.store = Vault(root)",
+            "class relay:\n    def __init__(instance): instance.read: object = Vault",
+            "class relay:\n    def __init__(self): self.ops = [Vault()]",
+            "class relay:\n    @property\n    def store(self): return Vault()",
+            "class relay: store = Vault()",
+            "make = Vault\ndef relay(): return make()",
+            "relay = Vault()",
+        ):
+            with self.subTest(body=body):
+                self.write("src/acme/adapter/internal.py", f"from ..domain.api import Vault\n{body}\n")
+                self.assert_rejected("architecture-api-origin", "acme.domain.api.Vault")
+        for body in (
+            "class relay:\n    def __init__(self): self._store = Vault()",
+            "class relay:\n    def __init__(self, Vault): self.store = Vault()",
+            "def relay(): return Vault().read()",
+        ):
+            with self.subTest(body=body):
+                self.write("src/acme/adapter/internal.py", f"from ..domain.api import Vault\n{body}\n")
+                self.assert_passes()
+        self.policy = self.policy.replace('layer = "proof"', 'layer = "proof"\ncontract = true')
+        self.write(
+            "src/acme/adapter/internal.py", "from ..domain.api import Vault\ndef relay(): return Vault()\n"
+        )
+        self.assert_passes()
+        self.policy = self.policy.replace('layer = "proof"\ncontract = true', 'layer = "proof"')
+        self.write("src/acme/domain/api.py", "def erase(): pass\n__all__ = ['erase']\n")
         # Unassigned facades cannot launder domain exports either.
         self.policy = self.policy.replace('domain = "books"\nlayer = "print"\ncontract = true\n', "")
         self.policy = self.policy.replace('layer = "proof"', 'layer = "proof"\ncontract = true')
