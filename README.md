@@ -39,14 +39,14 @@ Add the hook to `prek.toml`, pinned to a release tag:
 ```toml
 [[repos]]
 repo = "https://github.com/crypdick/architecture-boundaries"
-rev = "v10.1.0"
+rev = "v10.2.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
 
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+https://github.com/crypdick/architecture-boundaries@v10.1.0" architecture-boundaries
+uvx --from "git+https://github.com/crypdick/architecture-boundaries@v10.2.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
@@ -65,9 +65,10 @@ generates a baseline: every exception is written and justified by hand.
 
 ### Layer patterns
 
-Starting in 10.1, keep `version = 10` and add a pattern when several domains
-should follow the same import rules. Existing policies need no edits. Choose
-your own names. No directory names or layers are built in.
+Keep `version = 10` and add a pattern when several domains should follow the
+same import rules. Choose your own names. No directory names or layers are
+built in. In 10.2, cross-domain imports need an exact grant per importing
+layer. A 10.1 domain dependency alone no longer authorizes an import.
 
 For example, two domains share a rule: an endpoint may call a service, but only
 the service may import an unassigned storage adapter. In this excerpt, `app.core`
@@ -84,6 +85,7 @@ allowed_roles = ["storage"]
 [domains.orders]
 pattern = "request"
 allowed_dependencies = ["inventory"]
+allowed_contracts = {service = ["app.core.stock"]}
 
 [domains.inventory]
 pattern = "request"
@@ -100,16 +102,25 @@ layer = "endpoint"
 name = "place_order"
 root = "app.core.place_order"
 public = true
-allowed_dependencies = []
+allowed_dependencies = ["stock"]
 domain = "orders"
 layer = "service"
+
+[[packages]]
+name = "stock"
+root = "app.core.stock"
+public = true
+allowed_dependencies = []
+domain = "inventory"
+layer = "service"
+contract = true
 ```
 
 `orders_http` can import `place_order.api`: both the sibling grant and the layer
 rule allow it. Importing the storage adapter directly fails with
-`architecture-pattern` even if the role allows it. Assign inventory packages
-to the same pattern with `domain = "inventory"`. Code in the orders domain can
-import only designated inventory contracts. It still needs sibling grants.
+`architecture-pattern` even if the role allows it. Only the orders service
+can take names from `app.core.stock.api`. Giving the endpoint a sibling grant
+to stock would still leave that import forbidden.
 
 ### Upgrading from v9
 
@@ -317,6 +328,10 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
   `[]`). Layer graphs must be acyclic. A domain need not use every layer.
 - `domains.<name>`: names a `pattern` and optionally lists other domains in
   `allowed_dependencies` (default `[]`). The domain graph must be acyclic.
+  `allowed_contracts` maps a layer in this domain to a list of exact package
+  **roots** in those dependencies. Each root must declare its own contract.
+  Omitted layers get no grants. Name family members individually. Changing
+  a package name cannot redirect a grant.
 - Both `packages` and `package_families` accept `domain` and `layer` together.
   A public package with both may set `contract = true` (default false).
   Each explicit assignment starts a separate unit, one per family member.
@@ -329,11 +344,15 @@ Unknown fields, malformed types, duplicate list entries, and stale declarations 
   | Within one unit, or neither package in a domain | None |
   | Distinct units of one domain | Direct layer edge. Same-layer peers cannot import each other. |
   | Domain to unassigned package | Target role in the importing layer's `allowed_roles` |
-  | Between domains | Direct domain edge and target's public contract |
+  | Between domains | Direct domain edge, importing layer's exact grant and target's public contract |
   | Unassigned package into a domain | Target's public contract |
 
   A contract exposes only the declaring package's public module and exported
   names, not its descendants. It does not make an internal package global.
+  A facade cannot re-export a first-party binding across layer units, including
+  through an unassigned intermediary. Define the operation locally or import
+  the value directly from its owner. Private callers cannot pass a contract
+  module itself as a value to get around its export list.
 - `composition_roots`: optional exact module list. These modules bypass visibility,
   role restrictions and ordinary `__all__` checks, but not patterns, domain
   contracts, sibling grants, ownership, budgets, package
@@ -449,7 +468,8 @@ after the branch forked. Relative to each commit:
   `package_max_lines` may not rise or be removed.
 - A role that existed at the commit may not gain an `allowed_dependencies` entry.
 - Existing domains keep their pattern. Domain and layer dependency lists and
-  layer role grants may only shrink. Packages can adopt a pattern, but once
+  layer role grants may only shrink. The same holds for each domain's set
+  of (layer, contract root) pairs. Packages can adopt a pattern, but once
   assigned, each root keeps its unit, domain and layer, including inherited
   assignments. A non-contract in a domain cannot become a contract.
 - Two existing internal packages may not gain a directed dependency between
@@ -529,10 +549,16 @@ It does not prove an imported name is ever used at runtime.
 A module value is an import-bound name, an attribute chain from one, or a literal
 loader call, used as anything but the base of an attribute access; an import in a
 class body that binds a module; or a bare call of `globals()`, `locals()`, or
-`vars()`, whose result holds every module its scope imported. Only public modules
-are held to that rule, so a container built in a private module and re-exported
-through the facade still carries a module out, as does a module taken from
-`sys.modules`, `getattr`, or a renamed `globals`.
+`vars()`, whose result holds every module its scope imported. Public modules cannot
+hold any such value. Private modules cannot hold a scanned module from a
+different layer unit (including crossing into or out of a domain). The
+namespace-call restriction applies only to public modules.
+
+The origin check follows top-level imports, simple aliases and literal loaders
+through private helpers. It also catches a function whose only statement returns
+a reference to another unit's known class or function. It does not trace
+arbitrary data flow, containers, method bodies or the result of calling a
+function. Test the authority of injected objects and returned data separately.
 
 Files listed in `unchecked` are not parsed at all. A scanned module importing one
 is caught only when the import spells its path from the repository top. A
