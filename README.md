@@ -558,8 +558,12 @@ The origin check follows top-level imports, simple aliases and literal loaders
 through private helpers. A known foreign class or function cannot be exposed
 as a reference to one of its declared methods, in a literal
 list, tuple, set or dictionary, as a class attribute, as a public
-instance field assigned directly in `__init__`, or by a function or method whose
-sole statement returns that reference. At those same sites a contract cannot
+instance field assigned directly in `__init__`, or by returning that reference.
+Return checks follow simple local assignments, conditional expressions and
+individual control-flow branches, not binding changes across branches. They
+also check values passed to `dict`, `types.SimpleNamespace`, `functools.partial`
+and scanned dataclasses with public fields or base classes. Ordinary calls
+can consume callbacks without exposing them. At those same sites a contract cannot
 expose a direct construction of a class from another assigned, non-contract
 unit or inherit from such a class, including through a generic base. Calling operations and constructing public result types remain legal.
 The checker does not infer arbitrary data flow, mutations or factory results. Test
