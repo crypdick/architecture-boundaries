@@ -39,14 +39,14 @@ Add the hook to `prek.toml`, pinned to a release tag:
 ```toml
 [[repos]]
 repo = "https://github.com/crypdick/architecture-boundaries"
-rev = "v10.2.0"
+rev = "v10.3.0"
 hooks = [{id = "architecture-boundaries"}]
 ```
 
 The hook runs whole-tree on every commit; it ignores filenames. Run it directly with:
 
 ```bash
-uvx --from "git+https://github.com/crypdick/architecture-boundaries@v10.2.0" architecture-boundaries
+uvx --from "git+https://github.com/crypdick/architecture-boundaries@v10.3.0" architecture-boundaries
 ```
 
 `--root` selects the repository and defaults to the current directory. `--policy`
@@ -555,10 +555,11 @@ different layer unit (including crossing into or out of a domain). The
 namespace-call restriction applies only to public modules.
 
 The origin check follows top-level imports, simple aliases and literal loaders
-through private helpers. It also catches a function whose only statement returns
-a reference to another unit's known class or function. It does not trace
-arbitrary data flow, containers, method bodies or the result of calling a
-function. Test the authority of injected objects and returned data separately.
+through private helpers. A known foreign class or function cannot be exposed
+in a literal list, tuple, set or dictionary, as a class attribute, or by a
+function or method whose sole statement returns that reference. The checker
+does not trace arbitrary data flow, mutations or what a call produces. Test
+the authority of injected objects and returned data separately.
 
 Files listed in `unchecked` are not parsed at all. A scanned module importing one
 is caught only when the import spells its path from the repository top. A

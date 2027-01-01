@@ -160,28 +160,27 @@ def _foreign_exports(
 def _foreign_origin(
     public: str, name: str, ownership: Ownership, imports: dict[str, ModuleImports]
 ) -> str | None:
-    """Trace aliases across local helpers; a direct return matters only for a known class or function."""
+    """Direct aliases expose any binding. Embedded references expose known operations."""
     source = ownership.owners[public].assignment
+    pending = [(f"{public}.{name}", False)]
     seen = set()
-    symbol: str | None = f"{public}.{name}"
-    returned = False
-    while symbol and symbol not in seen:
-        seen.add(symbol)
+    while pending:
+        symbol, embedded = pending.pop()
+        if (symbol, embedded) in seen:
+            continue
+        seen.add((symbol, embedded))
         module, _, attribute = symbol.rpartition(".")
         if module not in imports:
-            break
+            continue
         binding = imports[module].bindings.get(attribute)
         if source != ownership.owners[module].assignment and (
-            not returned or (binding and binding.definition)
+            not embedded or (binding and binding.definition)
         ):
             return symbol
-        if binding is None:
-            break
-        if binding.returns and not returned:
-            returned = True
-            symbol = binding.returns
-        else:
-            symbol = binding.alias
+        if binding:
+            if binding.alias:
+                pending.append((binding.alias, embedded))
+            pending.extend((ref, True) for ref in binding.references)
     return None
 
 

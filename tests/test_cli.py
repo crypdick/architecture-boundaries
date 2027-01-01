@@ -1688,6 +1688,15 @@ allowed_contracts.runtime = ["acme.domain.conversations_runtime"]
             "from ..domain import api as imported\ntemporary = imported.erase\nrelay: object = temporary",
             "from ..domain.api import erase\n@decorate\nasync def relay(): return erase",
             "import acme.domain.api as m\ndef relay(): return m.erase",
+            "from ..domain.api import erase\nrelay = {'operations': [erase]}",
+            "from ..domain.api import erase\nrelay = (None, {erase})",
+            "from ..domain.api import erase\nrelay, _ = (erase, 1)",
+            "from ..domain.api import erase\nclass relay: operation = erase",
+            "from ..domain.api import erase\nclass relay: operation = staticmethod(erase)",
+            "from ..domain.api import erase\nclass relay:\n    def capability(self): return erase",
+            "from ..domain.api import erase\nclass relay:\n    @property\n    def ops(self): return [erase]",
+            "from ..domain.api import erase\ndef relay(): return {'erase': erase}",
+            "from ..domain.api import erase\nops = [erase]\ndef relay(): return ops",
         ):
             with self.subTest(source=source):
                 self.write("src/acme/adapter/internal.py", source + "\n")
@@ -1698,6 +1707,16 @@ allowed_contracts.runtime = ["acme.domain.conversations_runtime"]
             "src/acme/adapter/internal.py", "from ..domain.api import erase\ndef relay(): return erase()\n"
         )
         self.assert_passes()
+        for body in (
+            "relay = {'result': erase()}",
+            "_, relay = (erase, 'data')",
+            "def relay(erase): return (erase,)",
+            "class relay:\n    def operation(self): return erase()",
+            "class relay:\n    def operation(self, erase): return {'value': erase}",
+        ):
+            with self.subTest(body=body):
+                self.write("src/acme/adapter/internal.py", f"from ..domain.api import erase\n{body}\n")
+                self.assert_passes()
         # Unassigned facades cannot launder domain exports either.
         self.policy = self.policy.replace('domain = "books"\nlayer = "print"\ncontract = true\n', "")
         self.policy = self.policy.replace('layer = "proof"', 'layer = "proof"\ncontract = true')
